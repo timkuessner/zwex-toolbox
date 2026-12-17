@@ -29,8 +29,8 @@ function Install-Zwex {
     }
 
     switch ($Architecture) {
-        "X64" { $Asset = "zwex-toolbox-windows-x86_64.exe" }
-        "Arm64" { $Asset = "zwex-toolbox-windows-aarch64.exe" }
+        "X64" { $Platform = "windows-x86_64" }
+        "Arm64" { $Platform = "windows-aarch64" }
         default { throw "Unsupported architecture: $Architecture" }
     }
 
@@ -41,61 +41,74 @@ function Install-Zwex {
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
     try {
-        $BinaryFile = Join-Path $TempDir $Asset
-        $SumsFile = Join-Path $TempDir "checksums.txt"
-        $SigFile = Join-Path $TempDir "checksums.txt.minisig2"
-        $PubFile = Join-Path $TempDir "updates.pub"
+        $ManifestFile = Join-Path $TempDir "update.json"
+        $SignatureFile = Join-Path $TempDir "update.json.minisig2"
+        $BinaryFile = $null
 
-        Write-Host "Downloading zwex..."
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/checksums.txt" -OutFile $SumsFile
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/checksums.txt.minisig2" -OutFile $SigFile
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $BinaryFile
+        Write-Host "Downloading zwex manifest..."
+        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/update.json" -OutFile $ManifestFile
+        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/update.json.minisig2" -OutFile $SignatureFile
 
         $Minisign = Get-Command minisign -ErrorAction SilentlyContinue
-        if ($Minisign) {
-            Set-Content -Path $PubFile -Encoding ascii -Value @(
-                "untrusted comment: zwex updates key",
-                $PubKey
-            )
-            & $Minisign.Source -Vq -p $PubFile -x $SigFile -m $SumsFile
-            if ($LASTEXITCODE -ne 0) {
-                throw "Signature verification FAILED (is your minisign version 2.0 or newer?). Nothing was installed."
-            }
-            Write-Host "Signature OK."
-        }
-        elseif ($env:ZWEX_ALLOW_UNVERIFIED -eq "1") {
-            Write-Warning "minisign not found; skipping signature check."
-        }
-        else {
-            throw ("minisign 2.0 or newer is required to verify the download " +
-                "(https://github.com/jedisct1/minisign). Install it, or set " +
-                "`$env:ZWEX_ALLOW_UNVERIFIED = '1' to continue with a checksum-only check.")
+        if (-not $Minisign) {
+            throw "Minisign 2.0 or newer is required to verify the update manifest (https://github.com/jedisct1/minisign)."
         }
 
-        $Expected = $null
-        foreach ($Line in Get-Content -Path $SumsFile) {
-            $Parts = $Line -split "\s+", 2
-            if ($Parts.Count -eq 2 -and $Parts[1].Trim().TrimStart("*") -eq $Asset) {
-                $Expected = $Parts[0].ToLowerInvariant()
-                break
-            }
+        & $Minisign.Source -V -q -P $PubKey -x $SignatureFile -m $ManifestFile
+        if ($LASTEXITCODE -ne 0) {
+            throw "Manifest signature verification FAILED. Nothing was installed."
         }
+        Write-Host "Manifest signature OK."
+
+        $Manifest = Get-Content -Raw -Path $ManifestFile | ConvertFrom-Json
+        if ([int]$Manifest.schema -ne 1) {
+            throw "Unsupported update manifest schema: $($Manifest.schema)"
+        }
+
+        $AssetProperty = $Manifest.assets.PSObject.Properties[$Platform]
+        if (-not $AssetProperty) {
+            throw "No zwex build is available for $Platform."
+        }
+
+        $AssetEntry = $AssetProperty.Value
+        $Asset = [string]$AssetEntry.file
+        $Expected = ([string]$AssetEntry.sha256).ToLowerInvariant()
+
+        if ($Asset -notmatch '^[A-Za-z0-9._+-]{1,255}$' -or $Asset -in @(".", "..")) {
+            throw "The update manifest contains an invalid asset filename."
+        }
+        if ($Expected -notmatch '^[a-f0-9]{64}$') {
+            throw "The update manifest contains an invalid SHA-256 digest."
+        }
+
+        $BinaryFile = Join-Path $TempDir $Asset
+        Write-Host "Downloading $Asset..."
+        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $BinaryFile
 
         $Actual = (Get-FileHash -Path $BinaryFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        if (-not $Expected -or $Expected -ne $Actual) {
-            throw "Checksum mismatch for $Asset. Nothing was installed."
+        if ($Expected -ne $Actual) {
+            throw "SHA-256 verification FAILED for $Asset. Nothing was installed."
         }
-        Write-Host "Checksum OK."
+        Write-Host "Binary SHA-256 OK."
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
+        $Old = "$Destination.old"
         if (Test-Path $Destination) {
-            $Old = "$Destination.old"
             Remove-Item $Old -Force -ErrorAction SilentlyContinue
             Move-Item -Force $Destination $Old
         }
-        Move-Item -Force $BinaryFile $Destination
-        Remove-Item "$Destination.old" -Force -ErrorAction SilentlyContinue
+
+        try {
+            Move-Item -Force $BinaryFile $Destination
+        }
+        catch {
+            if ((Test-Path $Old) -and -not (Test-Path $Destination)) {
+                Move-Item -Force $Old $Destination
+            }
+            throw
+        }
+        Remove-Item $Old -Force -ErrorAction SilentlyContinue
 
         $Changed = $false
         $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)

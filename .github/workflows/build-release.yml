@@ -63,7 +63,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -167,7 +167,7 @@ jobs:
           ./dist/"$ASSET" --version
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zwex-${{ matrix.platform }}
           path: dist/${{ matrix.asset }}
@@ -181,18 +181,16 @@ jobs:
 
     permissions:
       contents: read
-      id-token: write
-      attestations: write
 
     steps:
       - name: Download all binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: zwex-*
           path: dist
           merge-multiple: true
 
-      - name: Generate update manifest and checksums
+      - name: Generate update manifest
         run: |
           set -euo pipefail
 
@@ -235,20 +233,11 @@ jobs:
               assets: $assets
             }' > dist/update.json
 
-          (cd dist && sha256sum zwex-toolbox-* > checksums.txt)
-
           echo "Generated update.json:"
           cat dist/update.json
-          echo "Generated checksums.txt:"
-          cat dist/checksums.txt
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/zwex-toolbox-*
 
       - name: Upload release package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-package
           path: dist/*

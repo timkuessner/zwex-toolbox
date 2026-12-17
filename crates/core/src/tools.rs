@@ -2,14 +2,17 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
+use semver::Version;
+
 use crate::download::download_verified;
 use crate::error::ToolboxError;
+use crate::locks::{try_metadata_lock, try_tool_lock};
 use crate::platform::make_executable;
 use crate::registry::{
     ToolEntry, current_platform_asset, fetch_registry, validate_entry, validate_tool_name,
 };
 use crate::store::{
-    prepare_directory, read_installed, store_root, tool_binary_path, tools_root, write_installed,
+    prepare_directory, read_installed, store_root, tool_binary_path, tools_root, update_installed,
 };
 
 #[derive(Debug, Clone)]
@@ -26,7 +29,40 @@ pub enum InstallOutcome {
     AlreadyInstalled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Updated,
+    UpToDate,
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateReport {
+    pub updated: Vec<String>,
+    pub up_to_date: Vec<String>,
+    pub skipped_busy: Vec<String>,
+    pub not_in_registry: Vec<String>,
+    pub no_longer_installed: Vec<String>,
+    pub failed: Vec<UpdateFailure>,
+}
+
+#[derive(Debug)]
+pub struct UpdateFailure {
+    pub name: String,
+    pub error: ToolboxError,
+}
+
 pub fn install(
+    entry: &ToolEntry,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<InstallOutcome, ToolboxError> {
+    validate_entry(entry)?;
+    let _lock = try_tool_lock(&entry.name, true)?
+        .ok_or_else(|| ToolboxError::ToolBusy(entry.name.clone()))?;
+
+    install_locked(entry, progress)
+}
+
+fn install_locked(
     entry: &ToolEntry,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<InstallOutcome, ToolboxError> {
@@ -70,6 +106,14 @@ pub fn install(
         progress,
     )?;
 
+    let metadata_lock = match try_metadata_lock()? {
+        Some(lock) => lock,
+        None => {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(ToolboxError::StoreBusy);
+        }
+    };
+
     if let Err(error) = make_executable(&temporary_path) {
         let _ = fs::remove_file(&temporary_path);
         return Err(error.into());
@@ -80,10 +124,8 @@ pub fn install(
         return Err(error.into());
     }
 
-    let mut updated = read_installed()?;
-    updated.insert(entry.name.clone(), entry.version.clone());
-    write_installed(&updated)?;
-
+    update_installed(&metadata_lock, &entry.name, Some(&entry.version))?;
+    drop(metadata_lock);
     prune_old_versions(&tool_directory, &entry.version);
 
     Ok(InstallOutcome::Installed)
@@ -97,6 +139,7 @@ fn prune_old_versions(tool_directory: &Path, keep: &str) {
     let Ok(entries) = fs::read_dir(tool_directory) else {
         return;
     };
+
     for entry in entries.flatten() {
         if entry.file_name().to_str() != Some(keep) {
             let _ = fs::remove_dir_all(entry.path());
@@ -117,6 +160,105 @@ pub fn install_by_name(
         .ok_or_else(|| ToolboxError::UnknownTool(name.to_owned()))?;
 
     install(entry, progress)
+}
+
+pub fn update_by_name(
+    registry_url: &str,
+    name: &str,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<UpdateOutcome, ToolboxError> {
+    validate_tool_name(name)?;
+    let registry = fetch_registry(registry_url)?;
+    let entry = registry
+        .find(name)
+        .ok_or_else(|| ToolboxError::UnknownTool(name.to_owned()))?;
+
+    let _lock =
+        try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
+    let installed = read_installed()?;
+    let current_version = installed
+        .get(name)
+        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?;
+
+    let binary_exists = tool_binary_path(name, current_version)?.is_file();
+    let newer = is_newer_version(current_version, &entry.version)?;
+    let same = is_same_version(current_version, &entry.version)?;
+    if !newer && (!same || binary_exists) {
+        return Ok(UpdateOutcome::UpToDate);
+    }
+
+    match install_locked(entry, progress)? {
+        InstallOutcome::Installed => Ok(UpdateOutcome::Updated),
+        InstallOutcome::AlreadyInstalled => Ok(UpdateOutcome::UpToDate),
+    }
+}
+
+pub fn update_all(
+    registry_url: &str,
+    mut progress: impl FnMut(&str, u64, Option<u64>),
+) -> Result<UpdateReport, ToolboxError> {
+    let installed_snapshot = read_installed()?;
+    if installed_snapshot.is_empty() {
+        return Ok(UpdateReport::default());
+    }
+
+    let registry = fetch_registry(registry_url)?;
+    let mut report = UpdateReport::default();
+
+    for name in installed_snapshot.keys() {
+        let Some(entry) = registry.find(name) else {
+            report.not_in_registry.push(name.clone());
+            continue;
+        };
+
+        let _lock = match try_tool_lock(name, true)? {
+            Some(lock) => lock,
+            None => {
+                report.skipped_busy.push(name.clone());
+                continue;
+            }
+        };
+
+        let current_installed = read_installed()?;
+        let Some(current_version) = current_installed.get(name) else {
+            report.no_longer_installed.push(name.clone());
+            continue;
+        };
+
+        let binary_exists = tool_binary_path(name, current_version)?.is_file();
+        let newer = is_newer_version(current_version, &entry.version)?;
+        let same = is_same_version(current_version, &entry.version)?;
+        if !newer && (!same || binary_exists) {
+            report.up_to_date.push(name.clone());
+            continue;
+        }
+
+        match install_locked(entry, |downloaded, total| {
+            progress(name, downloaded, total);
+        }) {
+            Ok(InstallOutcome::Installed) => report.updated.push(name.clone()),
+            Ok(InstallOutcome::AlreadyInstalled) => report.up_to_date.push(name.clone()),
+            Err(ToolboxError::StoreBusy) => report.skipped_busy.push(name.clone()),
+            Err(error) => report.failed.push(UpdateFailure {
+                name: name.clone(),
+                error,
+            }),
+        }
+    }
+
+    Ok(report)
+}
+
+fn is_newer_version(current: &str, available: &str) -> Result<bool, ToolboxError> {
+    let current = Version::parse(current).map_err(|_| ToolboxError::BadInstalled)?;
+    let available = Version::parse(available).map_err(|_| ToolboxError::BadRegistry)?;
+    Ok(available > current)
+}
+
+fn is_same_version(current: &str, available: &str) -> Result<bool, ToolboxError> {
+    let current = Version::parse(current).map_err(|_| ToolboxError::BadInstalled)?;
+    let available = Version::parse(available).map_err(|_| ToolboxError::BadRegistry)?;
+    Ok(available == current)
 }
 
 pub fn list(registry_url: &str) -> Result<Vec<ToolStatus>, ToolboxError> {
@@ -150,6 +292,8 @@ pub fn list(registry_url: &str) -> Result<Vec<ToolStatus>, ToolboxError> {
 
 pub fn run(name: &str, args: &[String]) -> Result<i32, ToolboxError> {
     validate_tool_name(name)?;
+    let _lock =
+        try_tool_lock(name, false)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
 
     let installed = read_installed()?;
     let version = installed
@@ -173,6 +317,7 @@ fn exit_code(status: &ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }
+
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -180,14 +325,17 @@ fn exit_code(status: &ExitStatus) -> i32 {
             return 128 + signal;
         }
     }
+
     1
 }
 
 pub fn remove(name: &str) -> Result<(), ToolboxError> {
     validate_tool_name(name)?;
+    let _lock =
+        try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
 
-    let mut installed = read_installed()?;
-    let was_listed = installed.remove(name).is_some();
+    let installed = read_installed()?;
+    let was_listed = installed.contains_key(name);
 
     let tool_directory = tools_root()?.join(name);
     let has_directory = tool_directory.exists();
@@ -197,11 +345,33 @@ pub fn remove(name: &str) -> Result<(), ToolboxError> {
     }
 
     if was_listed {
-        write_installed(&installed)?;
-    }
-    if has_directory {
-        fs::remove_dir_all(tool_directory)?;
+        let metadata_lock = try_metadata_lock()?.ok_or(ToolboxError::StoreBusy)?;
+        if has_directory {
+            fs::remove_dir_all(&tool_directory)?;
+        }
+        update_installed(&metadata_lock, name, None)?;
+    } else if has_directory {
+        fs::remove_dir_all(&tool_directory)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_version_comparison_never_downgrades() {
+        assert!(is_newer_version("1.2.0", "1.3.0").unwrap());
+        assert!(!is_newer_version("1.3.0", "1.3.0").unwrap());
+        assert!(!is_newer_version("2.0.0", "1.9.9").unwrap());
+        assert!(!is_same_version("2.0.0", "1.9.9").unwrap());
+    }
+
+    #[test]
+    fn update_version_comparison_uses_semver_precedence() {
+        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0").unwrap());
+        assert!(!is_newer_version("1.0.0", "1.0.0-beta.1").unwrap());
+    }
 }

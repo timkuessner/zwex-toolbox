@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use semver::Version;
 
 use crate::error::ToolboxError;
+use crate::locks::MetadataLock;
 use crate::platform::make_directory_private;
 use crate::registry::validate_tool_name;
 
@@ -79,6 +80,30 @@ pub(crate) fn read_installed() -> Result<BTreeMap<String, String>, ToolboxError>
     Ok(installed)
 }
 
+pub(crate) fn update_installed(
+    _lock: &MetadataLock,
+    name: &str,
+    version: Option<&str>,
+) -> Result<(), ToolboxError> {
+    validate_tool_name(name)?;
+    if let Some(version) = version {
+        Version::parse(version).map_err(|_| ToolboxError::BadInstalled)?;
+    }
+
+    let mut installed = read_installed()?;
+
+    match version {
+        Some(version) => {
+            installed.insert(name.to_owned(), version.to_owned());
+        }
+        None => {
+            installed.remove(name);
+        }
+    }
+
+    write_installed(&installed)
+}
+
 fn create_temp_file(directory: &Path) -> std::io::Result<(PathBuf, File)> {
     for _ in 0..TEMP_FILE_ATTEMPTS {
         let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -105,7 +130,7 @@ fn create_temp_file(directory: &Path) -> std::io::Result<(PathBuf, File)> {
     ))
 }
 
-pub(crate) fn write_installed(installed: &BTreeMap<String, String>) -> Result<(), ToolboxError> {
+fn write_installed(installed: &BTreeMap<String, String>) -> Result<(), ToolboxError> {
     for (name, version) in installed {
         if validate_tool_name(name).is_err() || Version::parse(version).is_err() {
             return Err(ToolboxError::BadInstalled);
@@ -118,8 +143,11 @@ pub(crate) fn write_installed(installed: &BTreeMap<String, String>) -> Result<()
     let path = root.join(INSTALLED_FILENAME);
     let serialized =
         serde_json::to_vec_pretty(installed).map_err(|_| ToolboxError::BadInstalled)?;
-    let (temporary_path, mut temporary_file) = create_temp_file(&root)?;
+    if serialized.len() as u64 > MAX_INSTALLED_BYTES {
+        return Err(ToolboxError::BadInstalled);
+    }
 
+    let (temporary_path, mut temporary_file) = create_temp_file(&root)?;
     let write_result = (|| -> std::io::Result<()> {
         temporary_file.write_all(&serialized)?;
         temporary_file.sync_all()

@@ -77,35 +77,34 @@ pub(crate) fn download_verified(
     directory: &Path,
     filename_prefix: &str,
     expected_sha256: &str,
-    progress: impl FnMut(u64, Option<u64>),
+    on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, ToolboxError> {
-    fs::create_dir_all(directory)?;
-
     let mut response = get(url, None)?;
-    let total = response.content_length();
-    let (path, mut file) = create_temp_file(directory, filename_prefix)?;
+    let total_size = response.content_length();
 
-    let verification = verify_reader_checksum(
+    if total_size.is_some_and(|length| length > MAX_DOWNLOAD_BYTES) {
+        return Err(ToolboxError::DownloadTooLarge {
+            limit: MAX_DOWNLOAD_BYTES,
+        });
+    }
+
+    let (temporary_path, mut temporary_file) = create_temp_file(directory, filename_prefix)?;
+    let result = verify_reader_checksum(
         &mut response,
-        &mut file,
+        &mut temporary_file,
         expected_sha256,
-        total,
+        total_size,
         MAX_DOWNLOAD_BYTES,
-        progress,
-    );
+        on_progress,
+    )
+    .and_then(|()| temporary_file.sync_all().map_err(ToolboxError::Io));
+    drop(temporary_file);
 
-    if let Err(error) = verification {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(error);
+    match result {
+        Ok(()) => Ok(temporary_path),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary_path);
+            Err(error)
+        }
     }
-
-    if let Err(error) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(error.into());
-    }
-
-    drop(file);
-    Ok(path)
 }

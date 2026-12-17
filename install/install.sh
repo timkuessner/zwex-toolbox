@@ -23,25 +23,25 @@ main() {
     local BASE_URL="https://github.com/${REPO}/releases/latest/download"
     local INSTALL_DIR="${HOME:?HOME is not set}/.local/bin"
 
-    local OS ARCH ASSET
+    local OS ARCH PLATFORM
     OS="$(uname -s)"
     ARCH="$(uname -m)"
 
     case "$OS-$ARCH" in
         Linux-x86_64)
-            ASSET="zwex-toolbox-linux-x86_64"
+            PLATFORM="linux-x86_64"
             ;;
         Linux-aarch64|Linux-arm64)
-            ASSET="zwex-toolbox-linux-aarch64"
+            PLATFORM="linux-aarch64"
             ;;
         Darwin-x86_64)
-            ASSET="zwex-toolbox-macos-x86_64"
+            PLATFORM="macos-x86_64"
             if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
-                ASSET="zwex-toolbox-macos-aarch64"
+                PLATFORM="macos-aarch64"
             fi
             ;;
         Darwin-arm64)
-            ASSET="zwex-toolbox-macos-aarch64"
+            PLATFORM="macos-aarch64"
             ;;
         *)
             die "Unsupported platform: $OS-$ARCH"
@@ -49,6 +49,8 @@ main() {
     esac
 
     command -v curl >/dev/null 2>&1 || die "curl is required."
+    command -v jq >/dev/null 2>&1 || die "jq is required to read the signed update manifest."
+    command -v minisign >/dev/null 2>&1 || die "Minisign 2.0 or newer is required to verify the update manifest."
 
     if [[ "$OS" == "Linux" ]]; then
         local LDD_OUT GLIBC_VERSION
@@ -73,32 +75,35 @@ main() {
             "$1" --output "$2"
     }
 
-    echo "Downloading zwex for $OS ($ARCH)..."
-    fetch "$BASE_URL/checksums.txt"          "$TMPD/checksums.txt"
-    fetch "$BASE_URL/checksums.txt.minisig2" "$TMPD/checksums.txt.minisig2"
-    fetch "$BASE_URL/$ASSET"                 "$TMPD/$ASSET"
+    echo "Downloading zwex update manifest..."
+    fetch "$BASE_URL/update.json" "$TMPD/update.json"
+    fetch "$BASE_URL/update.json.minisig2" "$TMPD/update.json.minisig2"
 
-    if command -v minisign >/dev/null 2>&1; then
-        printf 'untrusted comment: zwex updates key\n%s\n' "$PUBKEY" > "$TMPD/updates.pub"
-        if ! minisign -Vq \
-            -p "$TMPD/updates.pub" \
-            -x "$TMPD/checksums.txt.minisig2" \
-            -m "$TMPD/checksums.txt"; then
-            die "Signature verification FAILED (is your minisign version 2.0 or newer?). Nothing was installed."
-        fi
-        echo "Signature OK."
-    elif [[ "${ZWEX_ALLOW_UNVERIFIED:-}" == "1" ]]; then
-        echo "WARNING: minisign not found; skipping signature check." >&2
-    else
-        echo "minisign 2.0 or newer is required to verify the download." >&2
-        echo "Install it (macOS: brew install minisign; Linux: your package manager or" >&2
-        echo "https://github.com/jedisct1/minisign), or set ZWEX_ALLOW_UNVERIFIED=1" >&2
-        echo "to continue with a checksum-only check." >&2
-        exit 1
+    if ! minisign -V -q -P "$PUBKEY" \
+        -x "$TMPD/update.json.minisig2" \
+        -m "$TMPD/update.json"; then
+        die "Manifest signature verification FAILED. Nothing was installed."
     fi
+    echo "Manifest signature OK."
 
-    local EXPECTED ACTUAL
-    EXPECTED="$(awk -v f="$ASSET" '$2 == f { print $1 }' "$TMPD/checksums.txt")"
+    jq -e '.schema == 1' "$TMPD/update.json" >/dev/null \
+        || die "Unsupported or malformed update manifest."
+
+    local ASSET EXPECTED
+    ASSET="$(jq -er --arg platform "$PLATFORM" '.assets[$platform].file | strings' "$TMPD/update.json")" \
+        || die "No build is available for $PLATFORM."
+    EXPECTED="$(jq -er --arg platform "$PLATFORM" '.assets[$platform].sha256 | strings' "$TMPD/update.json" | tr '[:upper:]' '[:lower:]')" \
+        || die "The update manifest has no SHA-256 digest for $PLATFORM."
+
+    [[ "$ASSET" =~ ^[A-Za-z0-9._+-]{1,255}$ && "$ASSET" != "." && "$ASSET" != ".." ]] \
+        || die "The update manifest contains an invalid asset filename."
+    [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]] \
+        || die "The update manifest contains an invalid SHA-256 digest."
+
+    echo "Downloading $ASSET..."
+    fetch "$BASE_URL/$ASSET" "$TMPD/$ASSET"
+
+    local ACTUAL
     if command -v sha256sum >/dev/null 2>&1; then
         ACTUAL="$(sha256sum "$TMPD/$ASSET" | awk '{ print $1 }')"
     elif command -v shasum >/dev/null 2>&1; then
@@ -107,10 +112,10 @@ main() {
         die "sha256sum or shasum is required."
     fi
 
-    if [[ -z "$EXPECTED" || "$EXPECTED" != "$ACTUAL" ]]; then
-        die "Checksum mismatch for $ASSET. Nothing was installed."
+    if [[ "$EXPECTED" != "$ACTUAL" ]]; then
+        die "SHA-256 verification FAILED for $ASSET. Nothing was installed."
     fi
-    echo "Checksum OK."
+    echo "Binary SHA-256 OK."
 
     mkdir -p "$INSTALL_DIR"
     cp "$TMPD/$ASSET" "$INSTALL_DIR/.zwex.new"

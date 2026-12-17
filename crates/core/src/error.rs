@@ -38,6 +38,15 @@ pub enum ToolboxError {
     #[error("tool {0:?} is not installed")]
     NotInstalled(String),
 
+    #[error("tool {0:?} is currently running or being modified by another zwex instance")]
+    ToolBusy(String),
+
+    #[error("another zwex instance is performing an incompatible operation")]
+    InstanceBusy,
+
+    #[error("the installed-tools metadata is being modified by another zwex instance")]
+    StoreBusy,
+
     #[error("no build of {name} for {platform}")]
     UnsupportedPlatform { name: String, platform: String },
 

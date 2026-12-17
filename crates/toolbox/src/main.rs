@@ -3,8 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use toolbox_core::{
-    InstallOutcome, ToolboxError, UpdateStatus, check_for_update, install_by_name,
-    install_update_from_release, list, remove, run,
+    InstallOutcome, ToolboxError, UpdateOutcome, UpdateReport, UpdateStatus, acquire_instance_lock,
+    check_for_update, install_by_name, install_update_from_release, list, remove, run, update_all,
+    update_by_name,
 };
 
 const REGISTRY_URL: &str =
@@ -36,6 +37,12 @@ enum Commands {
         name: String,
     },
 
+    /// Update one installed tool, or all installed tools.
+    Update {
+        /// Name of the installed tool. Omit to update all installed tools.
+        name: Option<String>,
+    },
+
     /// Run an installed tool.
     Run {
         /// Name of the installed tool.
@@ -54,11 +61,21 @@ enum Commands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let self_update = matches!(&cli.command, Some(Commands::SelfUpdate { check: false }));
+
+    let _instance_lock = match acquire_instance_lock(self_update) {
+        Ok(lock) => lock,
+        Err(error) => {
+            report_error(&error);
+            return ExitCode::FAILURE;
+        }
+    };
 
     match cli.command {
         Some(Commands::SelfUpdate { check }) => run_self_update(check),
         Some(Commands::List) => run_list(),
         Some(Commands::Install { name }) => run_install(&name),
+        Some(Commands::Update { name }) => run_update(name.as_deref()),
         Some(Commands::Run { name, args }) => run_tool(&name, &args),
         Some(Commands::Remove { name }) => run_remove(&name),
         None => {
@@ -133,15 +150,7 @@ fn run_install(name: &str) -> ExitCode {
 
     let mut last_percent = None;
     let progress = |downloaded: u64, total: Option<u64>| {
-        let Some(total) = total.filter(|total| *total > 0) else {
-            return;
-        };
-
-        let percent = ((u128::from(downloaded) * 100) / u128::from(total)).min(100) as u32;
-        if last_percent != Some(percent) {
-            last_percent = Some(percent);
-            eprint!("\r  {percent:>3}%");
-        }
+        update_progress(downloaded, total, &mut last_percent);
     };
 
     let result = install_by_name(REGISTRY_URL, name, progress);
@@ -162,6 +171,132 @@ fn run_install(name: &str) -> ExitCode {
             report_error(&error);
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_update(name: Option<&str>) -> ExitCode {
+    match name {
+        Some(name) => run_update_one(name),
+        None => run_update_all(),
+    }
+}
+
+fn run_update_one(name: &str) -> ExitCode {
+    println!("Checking {name}...");
+    let mut last_percent = None;
+    let result = update_by_name(REGISTRY_URL, name, |downloaded, total| {
+        update_progress(downloaded, total, &mut last_percent);
+    });
+    if last_percent.is_some() {
+        eprintln!();
+    }
+
+    match result {
+        Ok(UpdateOutcome::Updated) => {
+            println!("Updated {name}.");
+            ExitCode::SUCCESS
+        }
+        Ok(UpdateOutcome::UpToDate) => {
+            println!("{name} is already up to date.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            report_error(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_update_all() -> ExitCode {
+    let mut active_tool: Option<String> = None;
+    let mut last_percent = None;
+
+    let result = update_all(REGISTRY_URL, |name, downloaded, total| {
+        if active_tool.as_deref() != Some(name) {
+            if active_tool.is_some() {
+                eprintln!();
+            }
+            active_tool = Some(name.to_owned());
+            last_percent = None;
+            eprint!("Updating {name}...");
+        }
+        let Some(total) = total.filter(|total| *total > 0) else {
+            return;
+        };
+        let percent = ((u128::from(downloaded) * 100) / u128::from(total)).min(100) as u32;
+        if last_percent != Some(percent) {
+            last_percent = Some(percent);
+            eprint!("\rUpdating {name}: {percent:>3}%");
+        }
+    });
+
+    if active_tool.is_some() {
+        eprintln!();
+    }
+
+    match result {
+        Ok(report) => print_update_report(report),
+        Err(error) => {
+            report_error(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_update_report(report: UpdateReport) -> ExitCode {
+    if report.updated.is_empty()
+        && report.up_to_date.is_empty()
+        && report.skipped_busy.is_empty()
+        && report.not_in_registry.is_empty()
+        && report.no_longer_installed.is_empty()
+        && report.failed.is_empty()
+    {
+        println!("No installed tools to update.");
+        return ExitCode::SUCCESS;
+    }
+
+    print_names("Updated", &report.updated);
+    print_names("Already up to date", &report.up_to_date);
+    print_names(
+        "Skipped because they are running or busy",
+        &report.skipped_busy,
+    );
+    print_names(
+        "No longer available in the registry",
+        &report.not_in_registry,
+    );
+    print_names("No longer installed", &report.no_longer_installed);
+
+    for failure in &report.failed {
+        eprintln!(
+            "error: failed to update {}: {}",
+            failure.name, failure.error
+        );
+        print_error_chain(&failure.error);
+    }
+
+    if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_names(label: &str, names: &[String]) {
+    if !names.is_empty() {
+        println!("{label}: {}", names.join(", "));
+    }
+}
+
+fn update_progress(downloaded: u64, total: Option<u64>, last_percent: &mut Option<u32>) {
+    let Some(total) = total.filter(|total| *total > 0) else {
+        return;
+    };
+
+    let percent = ((u128::from(downloaded) * 100) / u128::from(total)).min(100) as u32;
+    if *last_percent != Some(percent) {
+        *last_percent = Some(percent);
+        eprint!("\r  {percent:>3}%");
     }
 }
 
@@ -228,6 +363,17 @@ fn report_error(error: &ToolboxError) {
         }
         ToolboxError::NotInstalled(name) => {
             eprintln!("hint: run `zwex install {name}` first.");
+        }
+        ToolboxError::ToolBusy(name) => {
+            eprintln!("hint: close running instances of {name} and retry.");
+        }
+        ToolboxError::InstanceBusy => {
+            eprintln!("hint: another zwex command is active; retry after it exits.");
+        }
+        ToolboxError::StoreBusy => {
+            eprintln!(
+                "hint: another zwex instance is committing an installed-tools change; retry."
+            );
         }
         ToolboxError::UnsupportedPlatform { name, platform } => {
             eprintln!("hint: {name} has no build for {platform}.");
