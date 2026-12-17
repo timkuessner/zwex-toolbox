@@ -37,9 +37,9 @@ zwex --help
 zwex --version
 
 zwex list
-zwex install hello
-zwex run hello
-zwex remove hello
+zwex install zwex-hello
+zwex run zwex-hello
+zwex remove zwex-hello
 
 zwex self-update
 zwex self-update --check
