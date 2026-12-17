@@ -1,0 +1,143 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use semver::Version;
+
+use crate::error::ToolboxError;
+use crate::platform::make_directory_private;
+use crate::registry::validate_tool_name;
+
+const STORE_DIRNAME: &str = "zwex-toolbox";
+const TOOLS_DIRNAME: &str = "tools";
+const INSTALLED_FILENAME: &str = "installed.json";
+const MAX_INSTALLED_BYTES: u64 = 1024 * 1024;
+const TEMP_FILE_ATTEMPTS: usize = 32;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn store_root() -> Result<PathBuf, ToolboxError> {
+    dirs::data_dir()
+        .map(|path| path.join(STORE_DIRNAME))
+        .ok_or_else(|| {
+            ToolboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "could not determine the user data directory",
+            ))
+        })
+}
+
+pub(crate) fn tools_root() -> Result<PathBuf, ToolboxError> {
+    Ok(store_root()?.join(TOOLS_DIRNAME))
+}
+
+pub(crate) fn tool_binary_path(name: &str, version: &str) -> Result<PathBuf, ToolboxError> {
+    let filename = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+
+    Ok(tools_root()?.join(name).join(version).join(filename))
+}
+
+pub(crate) fn prepare_directory(path: &Path) -> Result<(), ToolboxError> {
+    fs::create_dir_all(path)?;
+    make_directory_private(path)?;
+    Ok(())
+}
+
+fn installed_path() -> Result<PathBuf, ToolboxError> {
+    Ok(store_root()?.join(INSTALLED_FILENAME))
+}
+
+pub(crate) fn read_installed() -> Result<BTreeMap<String, String>, ToolboxError> {
+    let path = installed_path()?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    if metadata.len() > MAX_INSTALLED_BYTES {
+        return Err(ToolboxError::BadInstalled);
+    }
+
+    let body = fs::read(&path)?;
+    let installed: BTreeMap<String, String> =
+        serde_json::from_slice(&body).map_err(|_| ToolboxError::BadInstalled)?;
+
+    for (name, version) in &installed {
+        if validate_tool_name(name).is_err() || Version::parse(version).is_err() {
+            return Err(ToolboxError::BadInstalled);
+        }
+    }
+
+    Ok(installed)
+}
+
+fn create_temp_file(directory: &Path) -> std::io::Result<(PathBuf, File)> {
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".installed-{}-{counter}.tmp", std::process::id()));
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary metadata file",
+    ))
+}
+
+pub(crate) fn write_installed(installed: &BTreeMap<String, String>) -> Result<(), ToolboxError> {
+    for (name, version) in installed {
+        if validate_tool_name(name).is_err() || Version::parse(version).is_err() {
+            return Err(ToolboxError::BadInstalled);
+        }
+    }
+
+    let root = store_root()?;
+    prepare_directory(&root)?;
+
+    let path = root.join(INSTALLED_FILENAME);
+    let serialized =
+        serde_json::to_vec_pretty(installed).map_err(|_| ToolboxError::BadInstalled)?;
+    let (temporary_path, mut temporary_file) = create_temp_file(&root)?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        temporary_file.write_all(&serialized)?;
+        temporary_file.sync_all()
+    })();
+    drop(temporary_file);
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error.into());
+    }
+
+    if let Err(error) = fs::rename(&temporary_path, &path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error.into());
+    }
+
+    #[cfg(unix)]
+    let _ = File::open(&root).and_then(|directory| directory.sync_all());
+
+    Ok(())
+}

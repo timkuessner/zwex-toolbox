@@ -1,0 +1,256 @@
+name: Build release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST_VERSION: "stable"
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            asset: zwex-toolbox-linux-x86_64
+
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-aarch64
+            asset: zwex-toolbox-linux-aarch64
+
+          # Windows
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            asset: zwex-toolbox-windows-x86_64.exe
+
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: windows-aarch64
+            asset: zwex-toolbox-windows-aarch64.exe
+
+          # macOS
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            asset: zwex-toolbox-macos-x86_64
+
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+            asset: zwex-toolbox-macos-aarch64
+
+    runs-on: ${{ matrix.runner }}
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - name: Configure platform build flags
+        run: |
+          set -euo pipefail
+
+          case "$RUNNER_OS" in
+            macOS)
+              echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+              ;;
+            Windows)
+              echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Check tag and release version
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$GITHUB_REF_NAME' is not of the form vX.Y.Z"
+            exit 1
+          fi
+
+          VERSION="$(cargo pkgid -p toolbox | sed 's/.*[#@]//')"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+
+          if [[ "$VERSION" != "$TAG_VERSION" ]]; then
+            echo "Cargo version: $VERSION"
+            echo "Git tag version: $TAG_VERSION"
+            exit 1
+          fi
+
+      - name: Format
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+
+      - name: Clippy
+        run: |
+          set -euo pipefail
+
+          cargo clippy --locked \
+            --workspace \
+            --all-targets \
+            --target "${{ matrix.target }}" \
+            -- -D warnings
+
+      - name: Test
+        run: |
+          set -euo pipefail
+
+          cargo test --locked \
+            --workspace \
+            --release \
+            --target "${{ matrix.target }}"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+
+          cargo build --locked \
+            --release \
+            -p toolbox \
+            --target "${{ matrix.target }}"
+
+      - name: Prepare binary
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          SOURCE="target/$TARGET/release/zwex"
+
+          if [[ "$ASSET" == *.exe ]]; then
+            SOURCE="${SOURCE}.exe"
+          fi
+
+          if [[ ! -f "$SOURCE" ]]; then
+            echo "Missing binary: $SOURCE"
+            exit 1
+          fi
+
+          cp "$SOURCE" "dist/$ASSET"
+
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            chmod +x "dist/$ASSET"
+          fi
+
+          ./dist/"$ASSET" --version
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwex-${{ matrix.platform }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Create release package
+    needs: build
+    runs-on: ubuntu-22.04
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zwex-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate update manifest and checksums
+        run: |
+          set -euo pipefail
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          ASSETS='{}'
+
+          add_asset() {
+            local platform="$1"
+            local filename="$2"
+
+            if [[ ! -f "dist/$filename" ]]; then
+              echo "Missing asset: $filename"
+              exit 1
+            fi
+
+            local hash
+            hash="$(sha256sum "dist/$filename" | awk '{print $1}')"
+
+            ASSETS="$(jq \
+              --arg platform "$platform" \
+              --arg filename "$filename" \
+              --arg hash "$hash" \
+              '. + {($platform): {file: $filename, sha256: $hash}}' \
+              <<< "$ASSETS")"
+          }
+
+          add_asset linux-x86_64 zwex-toolbox-linux-x86_64
+          add_asset linux-aarch64 zwex-toolbox-linux-aarch64
+          add_asset windows-x86_64 zwex-toolbox-windows-x86_64.exe
+          add_asset windows-aarch64 zwex-toolbox-windows-aarch64.exe
+          add_asset macos-x86_64 zwex-toolbox-macos-x86_64
+          add_asset macos-aarch64 zwex-toolbox-macos-aarch64
+
+          jq -n \
+            --arg version "$VERSION" \
+            --argjson assets "$ASSETS" \
+            '{
+              schema: 1,
+              version: $version,
+              assets: $assets
+            }' > dist/update.json
+
+          (cd dist && sha256sum zwex-toolbox-* > checksums.txt)
+
+          echo "Generated update.json:"
+          cat dist/update.json
+          echo "Generated checksums.txt:"
+          cat dist/checksums.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/zwex-toolbox-*
+
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
