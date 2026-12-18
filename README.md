@@ -4,30 +4,30 @@ Manage and run zwex tools.
 
 ### Linux / macOS
 
-Verified install (needs minisign 2.0+):
+**Verified install (requires Minisign 2.0+):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.sh | bash
 ```
 
-Install without minisign (checksum check only):
+**Install without Minisign (SHA-256 checksum verification only):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.sh | ZWEX_ALLOW_UNVERIFIED=1 bash
+curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install-without-minisign.sh | bash
 ```
 
 ### Windows (PowerShell)
 
-Verified install (needs minisign 2.0+):
+**Verified install (requires Minisign 2.0+):**
 
 ```powershell
 irm https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.ps1 | iex
 ```
 
-Install without minisign (checksum check only):
+**Install without Minisign (SHA-256 checksum verification only):**
 
 ```powershell
-$env:ZWEX_ALLOW_UNVERIFIED = "1"; irm https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.ps1 | iex
+irm https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install-without-minisign.ps1 | iex
 ```
 
 ## Usage
