@@ -96,7 +96,7 @@ jobs:
             exit 1
           fi
 
-          VERSION="$(cargo pkgid -p toolbox | sed 's/.*[#@]//')"
+          VERSION="$(cargo pkgid -p toolbox-cli | sed 's/.*[#@]//')"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
 
           if [[ "$VERSION" != "$TAG_VERSION" ]]; then
@@ -135,7 +135,7 @@ jobs:
 
           cargo build --locked \
             --release \
-            -p toolbox \
+            -p toolbox-cli \
             --target "${{ matrix.target }}"
 
       - name: Prepare binary

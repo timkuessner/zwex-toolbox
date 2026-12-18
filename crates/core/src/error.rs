@@ -47,6 +47,25 @@ pub enum ToolboxError {
     #[error("execution with the {0} runtime is not implemented in this version of zwex")]
     UnsupportedRuntime(String),
 
+    #[error(
+        "Python 3 with venv support was not found on PATH; install Python 3 with the venv module to install this package"
+    )]
+    PythonUnavailable,
+
+    #[error(
+        "the installed package Python environment is missing or invalid; reinstall the package"
+    )]
+    PythonEnvironmentInvalid,
+
+    #[error("could not configure the package Python environment: {0}")]
+    RuntimeConfiguration(String),
+
+    #[error("{operation} failed with exit status {status:?}")]
+    RuntimeCommandFailed {
+        operation: &'static str,
+        status: Option<i32>,
+    },
+
     #[error("installed package metadata is malformed")]
     BadPackageMetadata,
 

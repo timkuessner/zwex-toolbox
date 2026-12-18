@@ -24,6 +24,8 @@ pub struct PackageManifest {
     #[serde(default)]
     pub license: Option<String>,
     pub entrypoint: PackageEntrypoint,
+    #[serde(default)]
+    pub dependencies: Option<PackageDependencies>,
     pub artifacts: BTreeMap<String, PackageArtifact>,
 }
 
@@ -32,6 +34,13 @@ pub struct PackageManifest {
 pub struct PackageEntrypoint {
     pub runtime: PackageRuntime,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageDependencies {
+    #[serde(default)]
+    pub requirements: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -130,6 +139,7 @@ pub struct Package {
     pub description: String,
     pub license: Option<String>,
     pub entrypoint: PackageEntrypoint,
+    pub dependencies: Option<PackageDependencies>,
     pub artifacts: BTreeMap<String, PackageArtifact>,
     pub source: PackageSource,
 }
@@ -180,15 +190,22 @@ impl PackageManifest {
         }
 
         validate_relative_package_path(&self.entrypoint.path)?;
-        if self
-            .entrypoint
-            .path
-            .eq_ignore_ascii_case("zwex-installed.json")
-        {
-            return Err(ToolboxError::InvalidManifest(
-                "the root-level zwex-installed.json path is reserved for toolbox metadata"
-                    .to_owned(),
-            ));
+        validate_reserved_package_path(&self.entrypoint.path, "entrypoint")?;
+        if let Some(dependencies) = &self.dependencies {
+            if self.entrypoint.runtime != PackageRuntime::Python {
+                return Err(ToolboxError::InvalidManifest(
+                    "dependencies.requirements is supported only for Python packages".to_owned(),
+                ));
+            }
+            if let Some(requirements) = &dependencies.requirements {
+                validate_relative_package_path(requirements)?;
+                validate_reserved_package_path(requirements, "requirements file")?;
+                if requirements.eq_ignore_ascii_case(&self.entrypoint.path) {
+                    return Err(ToolboxError::InvalidManifest(
+                        "the requirements file and entrypoint must be different files".to_owned(),
+                    ));
+                }
+            }
         }
 
         if self.artifacts.is_empty() || self.artifacts.len() > MAX_ARTIFACTS {
@@ -236,6 +253,7 @@ impl PackageManifest {
             description: self.description,
             license: self.license,
             entrypoint: self.entrypoint,
+            dependencies: self.dependencies,
             artifacts: self.artifacts,
             source,
         };
@@ -281,6 +299,7 @@ impl Package {
                 runtime: PackageRuntime::Native,
                 path: entrypoint,
             },
+            dependencies: None,
             artifacts,
             source: PackageSource::Official {
                 repository: entry.repo.clone(),
@@ -318,15 +337,22 @@ impl Package {
             ));
         }
         validate_relative_package_path(&self.entrypoint.path)?;
-        if self
-            .entrypoint
-            .path
-            .eq_ignore_ascii_case("zwex-installed.json")
-        {
-            return Err(ToolboxError::InvalidManifest(
-                "the root-level zwex-installed.json path is reserved for toolbox metadata"
-                    .to_owned(),
-            ));
+        validate_reserved_package_path(&self.entrypoint.path, "entrypoint")?;
+        if let Some(dependencies) = &self.dependencies {
+            if self.entrypoint.runtime != PackageRuntime::Python {
+                return Err(ToolboxError::InvalidManifest(
+                    "dependencies.requirements is supported only for Python packages".to_owned(),
+                ));
+            }
+            if let Some(requirements) = &dependencies.requirements {
+                validate_relative_package_path(requirements)?;
+                validate_reserved_package_path(requirements, "requirements file")?;
+                if requirements.eq_ignore_ascii_case(&self.entrypoint.path) {
+                    return Err(ToolboxError::InvalidManifest(
+                        "the requirements file and entrypoint must be different files".to_owned(),
+                    ));
+                }
+            }
         }
         if self.artifacts.is_empty() || self.artifacts.len() > MAX_ARTIFACTS {
             return Err(ToolboxError::InvalidManifest(
@@ -391,6 +417,9 @@ pub(crate) fn validate_relative_package_path(value: &str) -> Result<(), ToolboxE
 
     let components: Vec<&str> = value.split('/').collect();
     if components.is_empty()
+        || components
+            .first()
+            .is_some_and(|component| component.eq_ignore_ascii_case(".zwex"))
         || components.iter().any(|component| {
             component.is_empty()
                 || *component == "."
@@ -407,6 +436,15 @@ pub(crate) fn validate_relative_package_path(value: &str) -> Result<(), ToolboxE
         return Err(invalid());
     }
 
+    Ok(())
+}
+
+fn validate_reserved_package_path(value: &str, description: &str) -> Result<(), ToolboxError> {
+    if value.eq_ignore_ascii_case("zwex-installed.json") {
+        return Err(ToolboxError::InvalidManifest(format!(
+            "the root-level zwex-installed.json path is reserved for toolbox metadata ({description})"
+        )));
+    }
     Ok(())
 }
 

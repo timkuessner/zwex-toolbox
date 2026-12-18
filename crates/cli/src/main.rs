@@ -1,11 +1,14 @@
 mod commands;
 mod errors;
+mod ui;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use toolbox_core::acquire_instance_lock;
+
+use commands::{info, install, list, maintenance, search, tool, update};
 
 #[derive(Debug, Parser)]
 #[command(name = "zwex", version, about = "Manage and run zwex tools")]
@@ -37,36 +40,35 @@ enum Commands {
     /// Refresh the signed official registry cache.
     Sync,
 
-    /// Install an official package or an explicitly opted-in community package.
+    /// Install a package, or search and pick packages with --search.
     Install {
-        /// Official package name or community OWNER/REPO reference.
+        /// Official package name, community OWNER/REPO reference, or search text with --search.
         package: String,
-        /// Required for every unverified community package installation.
+        /// Treat PACKAGE as search text and choose what to install from the results.
+        #[arg(long)]
+        search: bool,
+        /// With --search: also search unverified community packages.
+        #[arg(long, requires = "search")]
+        community: bool,
+        /// Required for unverified community packages (skips the prompt with --search).
         #[arg(long)]
         allow_unverified: bool,
     },
 
-    /// Update installed packages and zwex itself.
+    /// Update installed packages (official and community) and zwex itself.
     Update {
         /// Name of the installed package, or `self` for zwex itself. Omit to update everything.
         name: Option<String>,
-
         /// Check for updates without installing them.
         #[arg(long)]
         check: bool,
     },
 
     /// Remove an installed package.
-    Remove {
-        /// Name of the tool to remove.
-        name: String,
-    },
+    Remove { name: String },
 
     /// Verify installed package files against their recorded SHA-256 metadata.
-    Verify {
-        /// Optional installed package name. Omit to verify all installed packages.
-        name: Option<String>,
-    },
+    Verify { name: Option<String> },
 
     /// Remove stale temporary files and expired registry cache files.
     Clean,
@@ -79,20 +81,22 @@ enum Commands {
     External(Vec<OsString>),
 }
 
+impl Commands {
+    fn needs_exclusive_lock(&self) -> bool {
+        match self {
+            Commands::Clean => true,
+            Commands::Update { name, check: false } => name.as_deref().is_none_or(|n| n == "self"),
+            _ => false,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-
-    let exclusive = matches!(
-        &cli.command,
-        Some(Commands::Update {
-            name: None,
-            check: false
-        })
-    ) || matches!(&cli.command, Some(Commands::Clean))
-        || matches!(
-            &cli.command,
-            Some(Commands::Update { name: Some(name), check: false }) if name == "self"
-        );
+    let exclusive = cli
+        .command
+        .as_ref()
+        .is_some_and(Commands::needs_exclusive_lock);
 
     let _lock = match acquire_instance_lock(exclusive) {
         Ok(lock) => lock,
@@ -103,20 +107,27 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Some(Commands::List) => commands::list_tools(),
-        Some(Commands::Search { query, community }) => commands::search_packages(&query, community),
-        Some(Commands::Info { package }) => commands::package_info(&package),
-        Some(Commands::Sync) => commands::sync_registry(),
+        Some(Commands::List) => list::list_tools(),
+        Some(Commands::Search { query, community }) => search::search_packages(&query, community),
+        Some(Commands::Info { package }) => info::package_info(&package),
+        Some(Commands::Sync) => maintenance::sync_registry(),
+        Some(Commands::Install {
+            package,
+            search: true,
+            community,
+            allow_unverified,
+        }) => install::install_from_search(&package, community, allow_unverified),
         Some(Commands::Install {
             package,
             allow_unverified,
-        }) => commands::install_tool(&package, allow_unverified),
-        Some(Commands::Update { name, check }) => commands::update(name.as_deref(), check),
-        Some(Commands::Remove { name }) => commands::remove_tool(&name),
-        Some(Commands::Verify { name }) => commands::verify(&name),
-        Some(Commands::Clean) => commands::clean(),
-        Some(Commands::Doctor) => commands::doctor(),
-        Some(Commands::External(args)) => commands::run_tool(&args),
+            ..
+        }) => install::install_reference(&package, allow_unverified),
+        Some(Commands::Update { name, check }) => update::update(name.as_deref(), check),
+        Some(Commands::Remove { name }) => tool::remove_tool(&name),
+        Some(Commands::Verify { name }) => maintenance::verify(name.as_deref()),
+        Some(Commands::Clean) => maintenance::clean(),
+        Some(Commands::Doctor) => maintenance::doctor(),
+        Some(Commands::External(args)) => tool::run_tool(&args),
         None => commands::gui(),
     }
 }

@@ -238,6 +238,15 @@ fn safe_archive_path(raw: &str) -> Result<PathBuf, ToolboxError> {
             "the root-level zwex-installed.json path is reserved for toolbox metadata".to_owned(),
         ));
     }
+    if trimmed
+        .split('/')
+        .next()
+        .is_some_and(|component| component.eq_ignore_ascii_case(".zwex"))
+    {
+        return Err(ToolboxError::Archive(
+            "the root-level .zwex directory is reserved for toolbox-managed files".to_owned(),
+        ));
+    }
 
     let mut relative = PathBuf::new();
     for component in trimmed.split('/') {

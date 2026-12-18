@@ -78,6 +78,25 @@ fn print_hint(error: &ToolboxError) {
                 "hint: installation is supported, but launching packages with the {runtime} runtime is not implemented yet."
             );
         }
+        PythonUnavailable => {
+            eprintln!(
+                "hint: install Python 3 with its venv support (for example, python3-venv on Debian/Ubuntu) and ensure it is available on PATH."
+            );
+        }
+        PythonEnvironmentInvalid => {
+            eprintln!(
+                "hint: run `zwex install OWNER/REPO --allow-unverified` again to recreate the package-local environment."
+            );
+        }
+        RuntimeCommandFailed { operation, .. } => {
+            eprintln!(
+                "hint: inspect the Python/pip output above; check the package requirements file and network access."
+            );
+            eprintln!("operation: {operation}");
+        }
+        RuntimeConfiguration(_) => {
+            eprintln!("hint: check the current PATH for invalid entries and retry the package.");
+        }
         BadPackageMetadata => {
             eprintln!(
                 "hint: the installed package metadata is invalid; inspect the package version directory before reinstalling."

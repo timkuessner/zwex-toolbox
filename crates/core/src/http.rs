@@ -38,6 +38,7 @@ pub(crate) fn get(url: &str, timeout: Option<Duration>) -> Result<Response, Tool
         {
             return Err(ToolboxError::GithubRateLimited);
         }
+        eprintln!("HTTP error: {} for {}", status, url);
         return Err(ToolboxError::Http(status));
     }
 

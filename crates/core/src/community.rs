@@ -178,8 +178,9 @@ pub fn resolve_community_package(reference: &str) -> Result<Package, ToolboxErro
 
     let tag = format!("v{}", package.version);
     let mut release_url =
-        reqwest::Url::parse(&format!("{GITHUB_API}/repos/{owner}/{name}/releases/tags/"))
+        reqwest::Url::parse(&format!("{GITHUB_API}/repos/{owner}/{name}/releases/tags"))
             .map_err(|error| ToolboxError::InvalidPackageReference(error.to_string()))?;
+
     release_url
         .path_segments_mut()
         .map_err(|_| ToolboxError::InvalidPackageReference(reference.to_owned()))?

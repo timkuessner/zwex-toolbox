@@ -1,12 +1,14 @@
+use crate::registry::Registry;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use semver::Version;
-use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::archive::extract_archive;
 use crate::checksum::sha256_file;
@@ -24,6 +26,10 @@ use crate::platform::{make_executable, platform_key};
 use crate::registry::{
     ToolEntry, current_platform_asset, fetch_registry, sync_registry, validate_entry,
     validate_tool_name,
+};
+use crate::runtime::{
+    configure_python_command, ensure_python_available, prepare_python_environment,
+    python_environment_executable, python_environment_exists, validate_python_requirements_file,
 };
 use crate::store::{
     check_store_writable, clean_store, prepare_directory, read_installed, store_root, temp_root,
@@ -68,6 +74,10 @@ pub enum UpdateCheckStatus {
     NotInRegistry {
         installed_version: String,
     },
+    Failed {
+        installed_version: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +112,8 @@ struct InstalledPackageMetadata {
     format: PackageFormat,
     runtime: PackageRuntime,
     entrypoint: String,
+    #[serde(default)]
+    requirements: Option<String>,
     source: PackageSource,
     platform: String,
     artifact_sha256: String,
@@ -184,6 +196,9 @@ fn install_package_locked(
     {
         return Ok(InstallOutcome::AlreadyInstalled);
     }
+    if package.entrypoint.runtime == PackageRuntime::Python {
+        ensure_python_available()?;
+    }
 
     let root = store_root()?;
     prepare_directory(&root)?;
@@ -232,6 +247,10 @@ fn install_package_locked(
         format: artifact.format,
         runtime: package.entrypoint.runtime,
         entrypoint: package.entrypoint.path.clone(),
+        requirements: package
+            .dependencies
+            .as_ref()
+            .and_then(|dependencies| dependencies.requirements.clone()),
         source: package.source.clone(),
         platform: selected_platform.to_owned(),
         artifact_sha256: artifact.sha256.to_ascii_lowercase(),
@@ -251,18 +270,6 @@ fn install_package_locked(
     }
 
     let destination = tool_directory.join(&package.version);
-    let metadata_lock = match try_metadata_lock() {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            let _ = fs::remove_dir_all(&stage_directory);
-            return Err(ToolboxError::StoreBusy);
-        }
-        Err(error) => {
-            let _ = fs::remove_dir_all(&stage_directory);
-            return Err(error);
-        }
-    };
-
     let destination_exists = match path_exists_no_follow(&destination) {
         Ok(exists) => exists,
         Err(error) => {
@@ -305,22 +312,31 @@ fn install_package_locked(
         return Err(error.into());
     }
 
+    if package.entrypoint.runtime == PackageRuntime::Python {
+        let requirements = package
+            .dependencies
+            .as_ref()
+            .and_then(|dependencies| dependencies.requirements.as_deref());
+        if let Err(error) = prepare_python_environment(&destination, requirements) {
+            rollback_package_activation(&destination, backup.as_deref())?;
+            return Err(error);
+        }
+    }
+
+    let metadata_lock = match try_metadata_lock() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            rollback_package_activation(&destination, backup.as_deref())?;
+            return Err(ToolboxError::StoreBusy);
+        }
+        Err(error) => {
+            rollback_package_activation(&destination, backup.as_deref())?;
+            return Err(error);
+        }
+    };
+
     if let Err(error) = update_installed(&metadata_lock, &package.name, Some(&package.version)) {
-        if let Err(remove_error) = fs::remove_dir_all(&destination) {
-            if let Some(backup_path) = backup.as_ref() {
-                return Err(ToolboxError::RollbackFailed {
-                    backup: backup_path.clone(),
-                });
-            }
-            return Err(remove_error.into());
-        }
-        if let Some(backup_path) = backup.as_ref()
-            && fs::rename(backup_path, &destination).is_err()
-        {
-            return Err(ToolboxError::RollbackFailed {
-                backup: backup_path.clone(),
-            });
-        }
+        rollback_package_activation(&destination, backup.as_deref())?;
         return Err(error);
     }
 
@@ -358,8 +374,18 @@ fn prepare_package_contents(
     }
 
     let entrypoint = validate_entrypoint(stage_directory, &package.entrypoint.path)?;
-    if package.entrypoint.runtime == PackageRuntime::Native {
-        make_executable(&entrypoint)?;
+    match package.entrypoint.runtime {
+        PackageRuntime::Native => make_executable(&entrypoint)?,
+        PackageRuntime::Python => {
+            if let Some(requirements) = package
+                .dependencies
+                .as_ref()
+                .and_then(|dependencies| dependencies.requirements.as_deref())
+            {
+                validate_python_requirements_file(stage_directory, requirements)?;
+            }
+        }
+        PackageRuntime::Node | PackageRuntime::Bash => {}
     }
     Ok(())
 }
@@ -418,7 +444,7 @@ fn validate_entrypoint(root: &Path, relative: &str) -> Result<PathBuf, ToolboxEr
 
 fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf, ToolboxError> {
     for _ in 0..32 {
-        let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let counter = STAGING_COUNTER.fetch_add(1, Relaxed);
         let path = parent.join(format!(".{prefix}-{}-{counter}.tmp", std::process::id()));
         match fs::create_dir(&path) {
             Ok(()) => {
@@ -440,8 +466,32 @@ fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf, Toolb
 }
 
 fn unique_path(parent: &Path, prefix: &str) -> PathBuf {
-    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let counter = STAGING_COUNTER.fetch_add(1, Relaxed);
     parent.join(format!(".{prefix}-{}-{counter}.tmp", std::process::id()))
+}
+
+fn rollback_package_activation(
+    destination: &Path,
+    backup: Option<&Path>,
+) -> Result<(), ToolboxError> {
+    if let Err(error) = fs::remove_dir_all(destination) {
+        if let Some(backup) = backup {
+            return Err(ToolboxError::RollbackFailed {
+                backup: backup.to_path_buf(),
+            });
+        }
+        return Err(error.into());
+    }
+
+    if let Some(backup) = backup
+        && fs::rename(backup, destination).is_err()
+    {
+        return Err(ToolboxError::RollbackFailed {
+            backup: backup.to_path_buf(),
+        });
+    }
+
+    Ok(())
 }
 
 fn path_exists_no_follow(path: &Path) -> Result<bool, ToolboxError> {
@@ -495,6 +545,11 @@ fn read_package_metadata(
         || metadata
             .entrypoint
             .eq_ignore_ascii_case(INSTALLED_METADATA_FILENAME)
+        || metadata.requirements.as_ref().is_some_and(|requirements| {
+            validate_relative_package_path(requirements).is_err()
+                || requirements.eq_ignore_ascii_case(INSTALLED_METADATA_FILENAME)
+                || metadata.runtime != PackageRuntime::Python
+        })
         || !crate::checksum::is_valid_sha256(&metadata.artifact_sha256)
         || (metadata.platform != "any" && metadata.platform != platform_key())
         || (metadata.format == PackageFormat::Binary && metadata.runtime != PackageRuntime::Native)
@@ -517,7 +572,13 @@ fn read_package_metadata(
     if !metadata
         .files
         .iter()
-        .any(|file| file.path == metadata.entrypoint)
+        .any(|file| file.path.as_str() == metadata.entrypoint.as_str())
+        || metadata.requirements.as_ref().is_some_and(|requirements| {
+            !metadata
+                .files
+                .iter()
+                .any(|file| file.path.as_str() == requirements.as_str())
+        })
     {
         return Err(ToolboxError::BadPackageMetadata);
     }
@@ -551,11 +612,6 @@ fn collect_installed_files_recursive(
             .map_err(|_| "installed package contains a non-UTF-8 path".to_owned())?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "installed package contains a symbolic link at {path:?}"
-            ));
-        }
 
         let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
         let relative = relative
@@ -563,6 +619,19 @@ fn collect_installed_files_recursive(
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+
+        if relative.eq_ignore_ascii_case(".zwex") {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("the toolbox-managed .zwex path is not a real directory".to_owned());
+            }
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "installed package contains a symbolic link at {path:?}"
+            ));
+        }
+
         if metadata.is_file() && relative == INSTALLED_METADATA_FILENAME {
             continue;
         }
@@ -670,6 +739,8 @@ fn installed_package_matches(
             verify_installed_package_files(&root, &metadata.files),
             VerificationStatus::Verified
         );
+        let runtime_is_ready =
+            metadata.runtime != PackageRuntime::Python || python_environment_exists(&root);
         return Ok(metadata.source == package.source
             && metadata
                 .artifact_sha256
@@ -677,8 +748,14 @@ fn installed_package_matches(
             && metadata.format == artifact.format
             && metadata.runtime == package.entrypoint.runtime
             && metadata.entrypoint == package.entrypoint.path
+            && metadata.requirements
+                == package
+                    .dependencies
+                    .as_ref()
+                    .and_then(|value| value.requirements.clone())
             && metadata.platform == selected_platform
-            && files_are_intact);
+            && files_are_intact
+            && runtime_is_ready);
     }
 
     Ok(matches!(&package.source, PackageSource::Official { .. })
@@ -689,7 +766,10 @@ fn installed_package_matches(
 fn installed_entrypoint_exists(name: &str, version: &str) -> Result<bool, ToolboxError> {
     if let Some(metadata) = read_package_metadata(name, version)? {
         let root = tools_root()?.join(name).join(version);
-        return Ok(validate_entrypoint(&root, &metadata.entrypoint).is_ok());
+        let entrypoint_exists = validate_entrypoint(&root, &metadata.entrypoint).is_ok();
+        let runtime_is_ready =
+            metadata.runtime != PackageRuntime::Python || python_environment_exists(&root);
+        return Ok(entrypoint_exists && runtime_is_ready);
     }
     let path = tool_binary_path(name, version)?;
     match fs::symlink_metadata(path) {
@@ -716,14 +796,6 @@ fn prune_old_versions(tool_directory: &Path, keep: &str) {
     }
 }
 
-fn install_locked(
-    entry: &ToolEntry,
-    progress: impl FnMut(u64, Option<u64>),
-) -> Result<InstallOutcome, ToolboxError> {
-    let package = Package::from_legacy(entry)?;
-    install_package_locked(&package, progress)
-}
-
 pub fn install_by_name(
     registry_url: &str,
     name: &str,
@@ -737,161 +809,6 @@ pub fn install_by_name(
         .ok_or_else(|| ToolboxError::UnknownTool(name.to_owned()))?;
 
     install(entry, progress)
-}
-
-pub fn update_by_name(
-    registry_url: &str,
-    name: &str,
-    progress: impl FnMut(u64, Option<u64>),
-) -> Result<UpdateOutcome, ToolboxError> {
-    validate_tool_name(name)?;
-    let registry = fetch_registry(registry_url)?;
-    let entry = registry
-        .find(name)
-        .ok_or_else(|| ToolboxError::UnknownTool(name.to_owned()))?;
-
-    let _lock =
-        try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
-    let installed = read_installed()?;
-    let current_version = installed
-        .get(name)
-        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?;
-
-    let entrypoint_exists = installed_entrypoint_exists(name, current_version)?;
-    let newer = is_newer_version(current_version, &entry.version)?;
-    let same = is_same_version(current_version, &entry.version)?;
-    if !newer && (!same || entrypoint_exists) {
-        return Ok(UpdateOutcome::UpToDate);
-    }
-
-    match install_locked(entry, progress)? {
-        InstallOutcome::Installed => Ok(UpdateOutcome::Updated),
-        InstallOutcome::AlreadyInstalled => Ok(UpdateOutcome::UpToDate),
-    }
-}
-
-pub fn check_update_by_name(
-    registry_url: &str,
-    name: &str,
-) -> Result<UpdateCheckStatus, ToolboxError> {
-    validate_tool_name(name)?;
-
-    let installed = read_installed()?;
-    let current_version = installed
-        .get(name)
-        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?;
-
-    let registry = fetch_registry(registry_url)?;
-
-    check_installed_version(registry.find(name), current_version)
-}
-
-pub fn check_updates(registry_url: &str) -> Result<Vec<ToolUpdateCheck>, ToolboxError> {
-    let registry = fetch_registry(registry_url)?;
-    let installed = read_installed()?;
-
-    let mut checks = Vec::with_capacity(installed.len());
-
-    for (name, current_version) in &installed {
-        let status = check_installed_version(registry.find(name), current_version)?;
-
-        checks.push(ToolUpdateCheck {
-            name: name.clone(),
-            status,
-        });
-    }
-
-    Ok(checks)
-}
-
-fn check_installed_version(
-    entry: Option<&ToolEntry>,
-    installed_version: &str,
-) -> Result<UpdateCheckStatus, ToolboxError> {
-    let Some(entry) = entry else {
-        return Ok(UpdateCheckStatus::NotInRegistry {
-            installed_version: installed_version.to_owned(),
-        });
-    };
-
-    if is_newer_version(installed_version, &entry.version)? {
-        Ok(UpdateCheckStatus::Available {
-            installed_version: installed_version.to_owned(),
-            available_version: entry.version.clone(),
-        })
-    } else {
-        Ok(UpdateCheckStatus::UpToDate {
-            version: installed_version.to_owned(),
-        })
-    }
-}
-
-pub fn update_all(
-    registry_url: &str,
-    mut progress: impl FnMut(&str, u64, Option<u64>),
-) -> Result<UpdateReport, ToolboxError> {
-    let installed_snapshot = read_installed()?;
-    if installed_snapshot.is_empty() {
-        return Ok(UpdateReport::default());
-    }
-
-    let registry = fetch_registry(registry_url)?;
-    let mut report = UpdateReport::default();
-
-    for name in installed_snapshot.keys() {
-        let Some(entry) = registry.find(name) else {
-            report.not_in_registry.push(name.clone());
-            continue;
-        };
-
-        let _lock = match try_tool_lock(name, true)? {
-            Some(lock) => lock,
-            None => {
-                report.skipped_busy.push(name.clone());
-                continue;
-            }
-        };
-
-        let current_installed = read_installed()?;
-        let Some(current_version) = current_installed.get(name) else {
-            report.no_longer_installed.push(name.clone());
-            continue;
-        };
-
-        let entrypoint_exists = installed_entrypoint_exists(name, current_version)?;
-        let newer = is_newer_version(current_version, &entry.version)?;
-        let same = is_same_version(current_version, &entry.version)?;
-        if !newer && (!same || entrypoint_exists) {
-            report.up_to_date.push(name.clone());
-            continue;
-        }
-
-        match install_locked(entry, |downloaded, total| {
-            progress(name, downloaded, total);
-        }) {
-            Ok(InstallOutcome::Installed) => report.updated.push(name.clone()),
-            Ok(InstallOutcome::AlreadyInstalled) => report.up_to_date.push(name.clone()),
-            Err(ToolboxError::StoreBusy) => report.skipped_busy.push(name.clone()),
-            Err(error) => report.failed.push(UpdateFailure {
-                name: name.clone(),
-                error,
-            }),
-        }
-    }
-
-    Ok(report)
-}
-
-fn is_newer_version(current: &str, available: &str) -> Result<bool, ToolboxError> {
-    let current = Version::parse(current).map_err(|_| ToolboxError::BadInstalled)?;
-    let available = Version::parse(available).map_err(|_| ToolboxError::BadRegistry)?;
-    Ok(available > current)
-}
-
-fn is_same_version(current: &str, available: &str) -> Result<bool, ToolboxError> {
-    let current = Version::parse(current).map_err(|_| ToolboxError::BadInstalled)?;
-    let available = Version::parse(available).map_err(|_| ToolboxError::BadRegistry)?;
-    Ok(current == available)
 }
 
 pub fn list(registry_url: &str) -> Result<Vec<ToolStatus>, ToolboxError> {
@@ -910,14 +827,21 @@ pub fn list(registry_url: &str) -> Result<Vec<ToolStatus>, ToolboxError> {
         .collect();
 
     for (name, version) in &installed {
-        if !statuses.iter().any(|status| &status.name == name) {
-            statuses.push(ToolStatus {
-                name: name.clone(),
-                description: "(no longer in the registry)".to_owned(),
-                available_version: "-".to_owned(),
-                installed_version: Some(version.clone()),
-            });
+        if statuses.iter().any(|status| &status.name == name) {
+            continue;
         }
+        let description = match read_package_metadata(name, version)?.map(|m| m.source) {
+            Some(source @ PackageSource::Unverified { .. }) => {
+                format!("unverified community package ({})", source.repository())
+            }
+            _ => "(no longer in the registry)".to_owned(),
+        };
+        statuses.push(ToolStatus {
+            name: name.clone(),
+            description,
+            available_version: "-".to_owned(),
+            installed_version: Some(version.clone()),
+        });
     }
 
     Ok(statuses)
@@ -1008,7 +932,15 @@ pub fn verify_installed(
     for (package_name, version) in selected {
         if let Some(metadata) = read_package_metadata(&package_name, &version)? {
             let root = tools_root()?.join(&package_name).join(&version);
-            let status = verify_installed_package_files(&root, &metadata.files);
+            let mut status = verify_installed_package_files(&root, &metadata.files);
+            if matches!(status, VerificationStatus::Verified)
+                && metadata.runtime == PackageRuntime::Python
+                && !python_environment_exists(&root)
+            {
+                status = VerificationStatus::Unverifiable(
+                    "the package-local Python environment is missing or invalid; reinstall the package".to_owned(),
+                );
+            }
             results.push(VerificationResult {
                 name: package_name,
                 version,
@@ -1083,24 +1015,38 @@ pub fn clean() -> Result<usize, ToolboxError> {
 }
 
 fn check_required_runtimes() -> Result<BTreeMap<String, bool>, ToolboxError> {
-    let mut required = BTreeMap::<String, PackageRuntime>::new();
+    let mut required = BTreeMap::<String, bool>::new();
+    let mut has_python_packages = false;
+    let mut python_environments_ok = true;
+
     for (name, version) in read_installed()? {
-        if let Some(metadata) = read_package_metadata(&name, &version)?
-            && metadata.runtime != PackageRuntime::Native
-        {
-            required.insert(metadata.runtime.to_string(), metadata.runtime);
+        if let Some(metadata) = read_package_metadata(&name, &version)? {
+            match metadata.runtime {
+                PackageRuntime::Python => {
+                    has_python_packages = true;
+                    let package_root = tools_root()?.join(&name).join(&version);
+                    python_environments_ok &= python_environment_exists(&package_root);
+                }
+                PackageRuntime::Native => {}
+                runtime => {
+                    let runtime_name = runtime.to_string();
+                    let available = runtime_candidates(runtime)
+                        .iter()
+                        .any(|candidate| executable_on_path(candidate));
+                    required
+                        .entry(runtime_name)
+                        .and_modify(|current| *current &= available)
+                        .or_insert(available);
+                }
+            }
         }
     }
 
-    Ok(required
-        .into_iter()
-        .map(|(name, runtime)| {
-            let available = runtime_candidates(runtime)
-                .iter()
-                .any(|candidate| executable_on_path(candidate));
-            (name, available)
-        })
-        .collect())
+    if has_python_packages {
+        required.insert("python".to_owned(), python_environments_ok);
+    }
+
+    Ok(required)
 }
 
 fn runtime_candidates(runtime: PackageRuntime) -> &'static [&'static str] {
@@ -1158,12 +1104,17 @@ pub fn doctor(registry_url: &str) -> DoctorReport {
                 report.checks.push(DoctorCheck {
                     name: format!("runtime: {runtime}"),
                     ok: available,
-                    detail: if available {
-                        format!("{runtime} was found on PATH")
-                    } else {
-                        format!(
+                    detail: match (runtime.as_str(), available) {
+                        ("python", true) => {
+                            "package-local Python environments are present".to_owned()
+                        }
+                        ("python", false) => {
+                            "a package-local Python environment is missing or invalid; reinstall the affected package".to_owned()
+                        }
+                        (_, true) => format!("{runtime} was found on PATH"),
+                        (_, false) => format!(
                             "{runtime} is required by an installed package but was not found on PATH"
-                        )
+                        ),
                     },
                 });
             }
@@ -1216,32 +1167,36 @@ pub fn run(name: &str, args: &[OsString]) -> Result<i32, ToolboxError> {
         .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?;
     let version_directory = tools_root()?.join(name).join(version);
 
-    let binary = match read_package_metadata(name, version)? {
+    let mut command = match read_package_metadata(name, version)? {
         Some(metadata) => {
-            if metadata.runtime != PackageRuntime::Native {
-                return Err(ToolboxError::UnsupportedRuntime(
-                    metadata.runtime.to_string(),
-                ));
+            let entrypoint = validate_entrypoint(&version_directory, &metadata.entrypoint)?;
+            match metadata.runtime {
+                PackageRuntime::Native => Command::new(entrypoint),
+                PackageRuntime::Python => {
+                    let python = python_environment_executable(&version_directory)?;
+                    let mut command = Command::new(&python);
+                    command.arg(entrypoint).current_dir(&version_directory);
+                    configure_python_command(&mut command, &version_directory, &python)?;
+                    command
+                }
+                runtime => return Err(ToolboxError::UnsupportedRuntime(runtime.to_string())),
             }
-            validate_entrypoint(&version_directory, &metadata.entrypoint)?
         }
         None => {
             let path = tool_binary_path(name, version)?;
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => path,
+                Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {}
                 Ok(_) => return Err(ToolboxError::NotInstalled(name.to_owned())),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(ToolboxError::NotInstalled(name.to_owned()));
                 }
                 Err(error) => return Err(error.into()),
             }
+            Command::new(path)
         }
     };
 
-    let status = Command::new(binary)
-        .args(args)
-        .status()
-        .map_err(ToolboxError::Spawn)?;
+    let status = command.args(args).status().map_err(ToolboxError::Spawn)?;
 
     Ok(exit_code(&status))
 }
@@ -1308,4 +1263,195 @@ pub fn remove(name: &str) -> Result<(), ToolboxError> {
     }
 
     Ok(())
+}
+
+struct LazyRegistry<'a> {
+    url: &'a str,
+    registry: Option<Registry>,
+}
+
+impl<'a> LazyRegistry<'a> {
+    fn new(url: &'a str) -> Self {
+        Self {
+            url,
+            registry: None,
+        }
+    }
+
+    fn get(&mut self) -> Result<&Registry, ToolboxError> {
+        if self.registry.is_none() {
+            self.registry = Some(fetch_registry(self.url)?);
+        }
+        Ok(self.registry.as_ref().expect("registry was loaded above"))
+    }
+}
+
+pub fn installed_versions() -> Result<BTreeMap<String, String>, ToolboxError> {
+    read_installed()
+}
+
+fn installed_version_of(name: &str) -> Result<String, ToolboxError> {
+    read_installed()?
+        .remove(name)
+        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))
+}
+
+fn resolve_update_package(
+    registry: &mut LazyRegistry<'_>,
+    name: &str,
+    installed_version: &str,
+) -> Result<Option<Package>, ToolboxError> {
+    let source = read_package_metadata(name, installed_version)?.map(|metadata| metadata.source);
+    if let Some(source @ PackageSource::Unverified { .. }) = source {
+        let package = resolve_community_package(source.repository())?;
+        if package.name != name || !matches!(package.source, PackageSource::Unverified { .. }) {
+            return Err(ToolboxError::BadPackageMetadata);
+        }
+        return Ok(Some(package));
+    }
+    registry
+        .get()?
+        .find(name)
+        .map(Package::from_legacy)
+        .transpose()
+}
+
+fn version_order(installed: &str, available: &str) -> Result<Ordering, ToolboxError> {
+    let installed = Version::parse(installed).map_err(|_| ToolboxError::BadInstalled)?;
+    let available = Version::parse(available).map_err(|_| ToolboxError::BadRegistry)?;
+    Ok(available.cmp(&installed))
+}
+
+fn update_installed_locked(
+    name: &str,
+    installed_version: &str,
+    package: &Package,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<UpdateOutcome, ToolboxError> {
+    match version_order(installed_version, &package.version)? {
+        Ordering::Less => return Ok(UpdateOutcome::UpToDate),
+        Ordering::Equal if installed_entrypoint_exists(name, installed_version)? => {
+            return Ok(UpdateOutcome::UpToDate);
+        }
+        _ => {}
+    }
+    Ok(match install_package_locked(package, progress)? {
+        InstallOutcome::Installed => UpdateOutcome::Updated,
+        InstallOutcome::AlreadyInstalled => UpdateOutcome::UpToDate,
+    })
+}
+
+fn check_installed(
+    registry: &mut LazyRegistry<'_>,
+    name: &str,
+    installed_version: &str,
+) -> Result<UpdateCheckStatus, ToolboxError> {
+    let installed_version = installed_version.to_owned();
+    let Some(package) = resolve_update_package(registry, name, &installed_version)? else {
+        return Ok(UpdateCheckStatus::NotInRegistry { installed_version });
+    };
+    Ok(
+        if version_order(&installed_version, &package.version)? == Ordering::Greater {
+            UpdateCheckStatus::Available {
+                installed_version,
+                available_version: package.version,
+            }
+        } else {
+            UpdateCheckStatus::UpToDate {
+                version: installed_version,
+            }
+        },
+    )
+}
+
+pub fn update_by_name(
+    registry_url: &str,
+    name: &str,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<UpdateOutcome, ToolboxError> {
+    validate_tool_name(name)?;
+    let _lock =
+        try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
+    let installed_version = installed_version_of(name)?;
+    let package = resolve_update_package(
+        &mut LazyRegistry::new(registry_url),
+        name,
+        &installed_version,
+    )?
+    .ok_or_else(|| ToolboxError::UnknownTool(name.to_owned()))?;
+    update_installed_locked(name, &installed_version, &package, progress)
+}
+
+pub fn check_update_by_name(
+    registry_url: &str,
+    name: &str,
+) -> Result<UpdateCheckStatus, ToolboxError> {
+    validate_tool_name(name)?;
+    let installed_version = installed_version_of(name)?;
+    check_installed(
+        &mut LazyRegistry::new(registry_url),
+        name,
+        &installed_version,
+    )
+}
+
+pub fn check_updates(registry_url: &str) -> Result<Vec<ToolUpdateCheck>, ToolboxError> {
+    let mut registry = LazyRegistry::new(registry_url);
+    Ok(read_installed()?
+        .into_iter()
+        .map(|(name, installed_version)| {
+            let status =
+                check_installed(&mut registry, &name, &installed_version).unwrap_or_else(|error| {
+                    UpdateCheckStatus::Failed {
+                        installed_version: installed_version.clone(),
+                        reason: error.to_string(),
+                    }
+                });
+            ToolUpdateCheck { name, status }
+        })
+        .collect())
+}
+
+pub fn update_all(
+    registry_url: &str,
+    mut progress: impl FnMut(&str, u64, Option<u64>),
+) -> Result<UpdateReport, ToolboxError> {
+    let installed_snapshot = read_installed()?;
+    let mut registry = LazyRegistry::new(registry_url);
+    let mut report = UpdateReport::default();
+
+    for name in installed_snapshot.keys() {
+        let Some(_lock) = try_tool_lock(name, true)? else {
+            report.skipped_busy.push(name.clone());
+            continue;
+        };
+        let Some(installed_version) = read_installed()?.remove(name) else {
+            report.no_longer_installed.push(name.clone());
+            continue;
+        };
+
+        let outcome = match resolve_update_package(&mut registry, name, &installed_version) {
+            Ok(Some(package)) => {
+                update_installed_locked(name, &installed_version, &package, |d, t| {
+                    progress(name, d, t)
+                })
+            }
+            Ok(None) => {
+                report.not_in_registry.push(name.clone());
+                continue;
+            }
+            Err(error) => Err(error),
+        };
+
+        match outcome {
+            Ok(UpdateOutcome::Updated) => report.updated.push(name.clone()),
+            Ok(UpdateOutcome::UpToDate) => report.up_to_date.push(name.clone()),
+            Err(ToolboxError::StoreBusy) => report.skipped_busy.push(name.clone()),
+            Err(error) => report.failed.push(UpdateFailure {
+                name: name.clone(),
+                error,
+            }),
+        }
+    }
+    Ok(report)
 }
