@@ -16,13 +16,34 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// List tools available in the registry.
+    /// List tools available in the official registry.
     List,
 
-    /// Install a tool from the registry.
+    /// Search official packages. Add --community to search unverified GitHub packages.
+    Search {
+        /// Text to search for in package names and descriptions.
+        query: String,
+        /// Include repositories tagged with the zwex-tool-unverified GitHub topic.
+        #[arg(long)]
+        community: bool,
+    },
+
+    /// Show package metadata and trust/source information.
+    Info {
+        /// Official package name or community OWNER/REPO reference.
+        package: String,
+    },
+
+    /// Refresh the signed official registry cache.
+    Sync,
+
+    /// Install an official package or an explicitly opted-in community package.
     Install {
-        /// Name of the tool to install.
-        name: String,
+        /// Official package name or community OWNER/REPO reference.
+        package: String,
+        /// Required for every unverified community package installation.
+        #[arg(long)]
+        allow_unverified: bool,
     },
 
     /// Update installed packages and zwex itself.
@@ -35,11 +56,23 @@ enum Commands {
         check: bool,
     },
 
-    /// Remove an installed tool.
+    /// Remove an installed package.
     Remove {
         /// Name of the tool to remove.
         name: String,
     },
+
+    /// Verify installed package files against their recorded SHA-256 metadata.
+    Verify {
+        /// Optional installed package name. Omit to verify all installed packages.
+        name: Option<String>,
+    },
+
+    /// Remove stale temporary files and expired registry cache files.
+    Clean,
+
+    /// Diagnose store, platform, and official-registry availability.
+    Doctor,
 
     /// Execute an installed tool directly.
     #[command(external_subcommand)]
@@ -55,10 +88,11 @@ fn main() -> ExitCode {
             name: None,
             check: false
         })
-    ) || matches!(
-        &cli.command,
-        Some(Commands::Update { name: Some(name), check: false }) if name == "self"
-    );
+    ) || matches!(&cli.command, Some(Commands::Clean))
+        || matches!(
+            &cli.command,
+            Some(Commands::Update { name: Some(name), check: false }) if name == "self"
+        );
 
     let _lock = match acquire_instance_lock(exclusive) {
         Ok(lock) => lock,
@@ -70,9 +104,18 @@ fn main() -> ExitCode {
 
     match cli.command {
         Some(Commands::List) => commands::list_tools(),
-        Some(Commands::Install { name }) => commands::install_tool(&name),
+        Some(Commands::Search { query, community }) => commands::search_packages(&query, community),
+        Some(Commands::Info { package }) => commands::package_info(&package),
+        Some(Commands::Sync) => commands::sync_registry(),
+        Some(Commands::Install {
+            package,
+            allow_unverified,
+        }) => commands::install_tool(&package, allow_unverified),
         Some(Commands::Update { name, check }) => commands::update(name.as_deref(), check),
         Some(Commands::Remove { name }) => commands::remove_tool(&name),
+        Some(Commands::Verify { name }) => commands::verify(&name),
+        Some(Commands::Clean) => commands::clean(),
+        Some(Commands::Doctor) => commands::doctor(),
         Some(Commands::External(args)) => commands::run_tool(&args),
         None => commands::gui(),
     }

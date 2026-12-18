@@ -6,15 +6,30 @@ use serde::Deserialize;
 use crate::checksum::is_valid_sha256;
 use crate::crypto;
 use crate::error::ToolboxError;
-use crate::http::fetch_signed;
+use crate::http::fetch_signed_document;
+use crate::package::Package;
 use crate::platform::platform_key;
+use crate::store::{read_registry_cache, write_registry_cache};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_TOOLS: usize = 10_000;
 const MAX_DESCRIPTION_LEN: usize = 512;
 const MAX_ASSET_FILENAME_LEN: usize = 255;
 
-const RESERVED_COMMANDS: [&str; 6] = ["self-update", "list", "install", "update", "remove", "help"];
+const RESERVED_COMMANDS: [&str; 12] = [
+    "self-update",
+    "list",
+    "install",
+    "update",
+    "remove",
+    "help",
+    "search",
+    "info",
+    "sync",
+    "verify",
+    "clean",
+    "doctor",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registry {
@@ -25,6 +40,10 @@ pub struct Registry {
 impl Registry {
     pub fn find(&self, name: &str) -> Option<&ToolEntry> {
         self.tools.iter().find(|tool| tool.name == name)
+    }
+
+    pub fn to_packages(&self) -> Result<Vec<Package>, ToolboxError> {
+        self.tools.iter().map(Package::from_legacy).collect()
     }
 }
 
@@ -49,19 +68,47 @@ struct SchemaProbe {
 }
 
 pub fn fetch_registry(url: &str) -> Result<Registry, ToolboxError> {
-    let body = fetch_signed(url, crypto::verify_registry)?;
+    match fetch_signed_document(url, crypto::verify_registry) {
+        Ok((body, signature)) => {
+            let registry = parse_registry(&body)?;
+            let _ = write_registry_cache(&body, &signature);
+            Ok(registry)
+        }
+        Err(error @ ToolboxError::Network(_)) => {
+            if let Some(registry) = read_verified_registry_cache()? {
+                Ok(registry)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
 
-    let probe: SchemaProbe =
-        serde_json::from_slice(&body).map_err(|_| ToolboxError::BadRegistry)?;
+pub fn sync_registry(url: &str) -> Result<Registry, ToolboxError> {
+    let (body, signature) = fetch_signed_document(url, crypto::verify_registry)?;
+    let registry = parse_registry(&body)?;
+    write_registry_cache(&body, &signature)?;
+    Ok(registry)
+}
+
+fn read_verified_registry_cache() -> Result<Option<Registry>, ToolboxError> {
+    let Some((body, signature)) = read_registry_cache()? else {
+        return Ok(None);
+    };
+    crypto::verify_registry(&body, &signature)
+        .map_err(|error| ToolboxError::Signature(error.to_string()))?;
+    parse_registry(&body).map(Some)
+}
+
+fn parse_registry(body: &[u8]) -> Result<Registry, ToolboxError> {
+    let probe: SchemaProbe = serde_json::from_slice(body).map_err(|_| ToolboxError::BadRegistry)?;
     if probe.schema != SCHEMA_VERSION {
         return Err(ToolboxError::UnsupportedSchema(probe.schema));
     }
 
-    let registry: Registry =
-        serde_json::from_slice(&body).map_err(|_| ToolboxError::BadRegistry)?;
-
+    let registry: Registry = serde_json::from_slice(body).map_err(|_| ToolboxError::BadRegistry)?;
     validate_registry(&registry)?;
-
     Ok(registry)
 }
 

@@ -48,6 +48,41 @@ fn print_hint(error: &ToolboxError) {
             eprintln!("hint: {name} has no build for {platform}.");
         }
         BadRegistry => eprintln!("hint: check the registry JSON and its schema-1 entries."),
+        InvalidManifest(_) | UnsupportedManifestSchema(_) => {
+            eprintln!(
+                "hint: check the package's root zwex.json against the supported schema 1 contract."
+            );
+        }
+        InvalidPackageReference(_) => {
+            eprintln!(
+                "hint: community references must use OWNER/REPO and repositories must have the zwex-tool-unverified topic."
+            );
+        }
+        CommunityOptInRequired => {
+            eprintln!(
+                "hint: install community packages only when intended, using `zwex install OWNER/REPO --allow-unverified`."
+            );
+        }
+        GithubRateLimited => {
+            eprintln!(
+                "hint: GitHub's unauthenticated API quota has been reached; retry after the rate-limit window resets."
+            );
+        }
+        Archive(_) => {
+            eprintln!(
+                "hint: only safe regular files and directories are extracted; links and unsafe archive paths are rejected."
+            );
+        }
+        UnsupportedRuntime(runtime) => {
+            eprintln!(
+                "hint: installation is supported, but launching packages with the {runtime} runtime is not implemented yet."
+            );
+        }
+        BadPackageMetadata => {
+            eprintln!(
+                "hint: the installed package metadata is invalid; inspect the package version directory before reinstalling."
+            );
+        }
         InvalidChecksum => {
             eprintln!("hint: the published checksum must be a 64-character SHA-256 hex digest.");
         }

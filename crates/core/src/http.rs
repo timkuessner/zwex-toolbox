@@ -32,6 +32,12 @@ pub(crate) fn get(url: &str, timeout: Option<Duration>) -> Result<Response, Tool
 
     let status = response.status();
     if !status.is_success() {
+        if url.contains("api.github.com")
+            && (status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        {
+            return Err(ToolboxError::GithubRateLimited);
+        }
         return Err(ToolboxError::Http(status));
     }
 
@@ -76,6 +82,13 @@ pub(crate) fn fetch_signed(
     url: &str,
     verify: fn(&[u8], &str) -> Result<(), CryptoError>,
 ) -> Result<Vec<u8>, ToolboxError> {
+    fetch_signed_document(url, verify).map(|(body, _signature)| body)
+}
+
+pub(crate) fn fetch_signed_document(
+    url: &str,
+    verify: fn(&[u8], &str) -> Result<(), CryptoError>,
+) -> Result<(Vec<u8>, String), ToolboxError> {
     let mut retried = false;
     loop {
         let suffix = if retried {
@@ -92,7 +105,7 @@ pub(crate) fn fetch_signed(
         let signature = fetch_text(&format!("{url}.minisig2{suffix}"))?;
 
         match verify(&body, &signature) {
-            Ok(()) => return Ok(body),
+            Ok(()) => return Ok((body, signature)),
             Err(_) if !retried => retried = true,
             Err(error) => return Err(ToolboxError::Signature(error.to_string())),
         }

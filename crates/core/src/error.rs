@@ -26,6 +26,30 @@ pub enum ToolboxError {
     #[error("the registry file is malformed or contains invalid entries")]
     BadRegistry,
 
+    #[error("invalid package manifest: {0}")]
+    InvalidManifest(String),
+
+    #[error("unsupported package manifest schema {0}; this version supports schema 1")]
+    UnsupportedManifestSchema(u32),
+
+    #[error("invalid community package reference {0:?}; expected OWNER/REPO")]
+    InvalidPackageReference(String),
+
+    #[error("community packages are unverified; pass --allow-unverified to install")]
+    CommunityOptInRequired,
+
+    #[error("GitHub API rate limit reached")]
+    GithubRateLimited,
+
+    #[error("archive extraction failed: {0}")]
+    Archive(String),
+
+    #[error("execution with the {0} runtime is not implemented in this version of zwex")]
+    UnsupportedRuntime(String),
+
+    #[error("installed package metadata is malformed")]
+    BadPackageMetadata,
+
     #[error("unsupported metadata schema {0}; this version supports schema 1")]
     UnsupportedSchema(u32),
 

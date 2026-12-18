@@ -69,3 +69,19 @@ pub(crate) fn verify_reader_checksum<R: Read, W: Write>(
 
     Ok(())
 }
+
+pub(crate) fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; READ_BUF_SIZE];
+
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+
+    Ok(finalize_hex(hasher))
+}
