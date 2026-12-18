@@ -2,6 +2,8 @@
 
 Manage and run zwex tools.
 
+## Installation
+
 ### Linux / macOS
 
 **Verified install (requires Minisign 2.0+):**
@@ -10,7 +12,7 @@ Manage and run zwex tools.
 curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.sh | bash
 ```
 
-**Install without Minisign (SHA-256 checksum verification only):**
+**Without Minisign (SHA-256 verification only):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install-without-minisign.sh | bash
@@ -24,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/insta
 irm https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install.ps1 | iex
 ```
 
-**Install without Minisign (SHA-256 checksum verification only):**
+**Without Minisign (SHA-256 verification only):**
 
 ```powershell
 irm https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/install/install-without-minisign.ps1 | iex
@@ -37,27 +39,35 @@ zwex --help
 zwex --version
 
 zwex list
-zwex install zwex-hello
-zwex zwex-hello
-zwex remove zwex-hello
-zwex update zwex-hello
+zwex search tool
+zwex info tool
+zwex install tool
+zwex install --search tool
+zwex tool
 
+zwex update tool
+zwex update tool --check
 zwex update self
 zwex update self --check
+zwex update
+
+zwex remove tool
+zwex verify
+zwex clean
+zwex doctor
+zwex sync
 ```
 
-## Updating
+## Community packages
 
-To install the newest version of zwex:
-
-```bash
-zwex update self
-```
-
-To only check whether a newer version exists:
+Community packages are unverified and require explicit opt-in.
 
 ```bash
-zwex update self --check
+zwex search python --community
+zwex info owner/repository
+zwex install owner/repository --allow-unverified
+zwex install --search python --community
+zwex remove
 ```
 
 ## Supported platforms
