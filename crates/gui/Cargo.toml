@@ -1,13 +1,8 @@
 [package]
-name = "toolbox"
+name = "toolbox-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 toolbox-core = { path = "../core" }
-clap = { workspace = true }
-
-[[bin]]
-name = "zwex"
-path = "src/main.rs"

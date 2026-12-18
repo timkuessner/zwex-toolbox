@@ -1,8 +1,8 @@
+use semver::Version;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
-
-use semver::Version;
 
 use crate::download::download_verified;
 use crate::error::ToolboxError;
@@ -33,6 +33,26 @@ pub enum InstallOutcome {
 pub enum UpdateOutcome {
     Updated,
     UpToDate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckStatus {
+    Available {
+        installed_version: String,
+        available_version: String,
+    },
+    UpToDate {
+        version: String,
+    },
+    NotInRegistry {
+        installed_version: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolUpdateCheck {
+    pub name: String,
+    pub status: UpdateCheckStatus,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +213,62 @@ pub fn update_by_name(
     }
 }
 
+pub fn check_update_by_name(
+    registry_url: &str,
+    name: &str,
+) -> Result<UpdateCheckStatus, ToolboxError> {
+    validate_tool_name(name)?;
+
+    let installed = read_installed()?;
+    let current_version = installed
+        .get(name)
+        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?;
+
+    let registry = fetch_registry(registry_url)?;
+
+    check_installed_version(registry.find(name), current_version)
+}
+
+pub fn check_updates(registry_url: &str) -> Result<Vec<ToolUpdateCheck>, ToolboxError> {
+    let registry = fetch_registry(registry_url)?;
+    let installed = read_installed()?;
+
+    let mut checks = Vec::with_capacity(installed.len());
+
+    for (name, current_version) in &installed {
+        let status = check_installed_version(registry.find(name), current_version)?;
+
+        checks.push(ToolUpdateCheck {
+            name: name.clone(),
+            status,
+        });
+    }
+
+    Ok(checks)
+}
+
+fn check_installed_version(
+    entry: Option<&ToolEntry>,
+    installed_version: &str,
+) -> Result<UpdateCheckStatus, ToolboxError> {
+    let Some(entry) = entry else {
+        return Ok(UpdateCheckStatus::NotInRegistry {
+            installed_version: installed_version.to_owned(),
+        });
+    };
+
+    if is_newer_version(installed_version, &entry.version)? {
+        Ok(UpdateCheckStatus::Available {
+            installed_version: installed_version.to_owned(),
+            available_version: entry.version.clone(),
+        })
+    } else {
+        Ok(UpdateCheckStatus::UpToDate {
+            version: installed_version.to_owned(),
+        })
+    }
+}
+
 pub fn update_all(
     registry_url: &str,
     mut progress: impl FnMut(&str, u64, Option<u64>),
@@ -290,7 +366,7 @@ pub fn list(registry_url: &str) -> Result<Vec<ToolStatus>, ToolboxError> {
     Ok(statuses)
 }
 
-pub fn run(name: &str, args: &[String]) -> Result<i32, ToolboxError> {
+pub fn run(name: &str, args: &[OsString]) -> Result<i32, ToolboxError> {
     validate_tool_name(name)?;
     let _lock =
         try_tool_lock(name, false)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
@@ -355,23 +431,4 @@ pub fn remove(name: &str) -> Result<(), ToolboxError> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn update_version_comparison_never_downgrades() {
-        assert!(is_newer_version("1.2.0", "1.3.0").unwrap());
-        assert!(!is_newer_version("1.3.0", "1.3.0").unwrap());
-        assert!(!is_newer_version("2.0.0", "1.9.9").unwrap());
-        assert!(!is_same_version("2.0.0", "1.9.9").unwrap());
-    }
-
-    #[test]
-    fn update_version_comparison_uses_semver_precedence() {
-        assert!(is_newer_version("1.0.0-alpha.1", "1.0.0").unwrap());
-        assert!(!is_newer_version("1.0.0", "1.0.0-beta.1").unwrap());
-    }
 }

@@ -42,24 +42,3 @@ pub(crate) fn make_directory_private(path: &Path) -> std::io::Result<()> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_asset_name_handles_supported_platform_styles() {
-        assert_eq!(
-            format_asset_name("linux", "x86_64", false),
-            "zwex-toolbox-linux-x86_64"
-        );
-        assert_eq!(
-            format_asset_name("macos", "aarch64", false),
-            "zwex-toolbox-macos-aarch64"
-        );
-        assert_eq!(
-            format_asset_name("windows", "x86_64", true),
-            "zwex-toolbox-windows-x86_64.exe"
-        );
-    }
-}

@@ -18,6 +18,7 @@ pub use self_update::{
     UpdateStatus, check_for_update, compare_versions, install_update_from_release, parse_version,
 };
 pub use tools::{
-    InstallOutcome, ToolStatus, UpdateFailure, UpdateOutcome, UpdateReport, install,
-    install_by_name, list, remove, run, update_all, update_by_name,
+    InstallOutcome, ToolStatus, ToolUpdateCheck, UpdateCheckStatus, UpdateFailure, UpdateOutcome,
+    UpdateReport, check_update_by_name, check_updates, install, install_by_name, list, remove, run,
+    update_all, update_by_name,
 };

@@ -1490,11 +1490,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "toolbox"
+name = "toolbox-cli"
 version = "0.0.2"
 dependencies = [
  "clap",
  "toolbox-core",
+ "toolbox-gui",
 ]
 
 [[package]]
@@ -1510,6 +1511,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "toolbox-gui"
+version = "0.0.2"
+dependencies = [
+ "toolbox-core",
 ]
 
 [[package]]

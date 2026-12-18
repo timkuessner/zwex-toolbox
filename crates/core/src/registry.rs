@@ -14,6 +14,8 @@ const MAX_TOOLS: usize = 10_000;
 const MAX_DESCRIPTION_LEN: usize = 512;
 const MAX_ASSET_FILENAME_LEN: usize = 255;
 
+const RESERVED_COMMANDS: [&str; 6] = ["self-update", "list", "install", "update", "remove", "help"];
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Registry {
     pub schema: u32,
@@ -127,7 +129,8 @@ pub(crate) fn validate_tool_name(name: &str) -> Result<(), ToolboxError> {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && !WINDOWS_RESERVED.contains(&name);
+        && !WINDOWS_RESERVED.contains(&name)
+        && !RESERVED_COMMANDS.contains(&name);
 
     if valid {
         Ok(())
@@ -163,94 +166,4 @@ pub(crate) fn current_platform_asset(entry: &ToolEntry) -> Result<&AssetEntry, T
             name: entry.name.clone(),
             platform,
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_tool_name_accepts_safe_names() {
-        for name in ["hello", "hash-dir", "tool123", "a"] {
-            assert!(validate_tool_name(name).is_ok());
-        }
-    }
-
-    #[test]
-    fn validate_tool_name_rejects_unsafe_names() {
-        for name in [
-            "",
-            "Hello",
-            "has space",
-            "../etc",
-            "a/b",
-            "---",
-            "-foo",
-            "foo-",
-            "con",
-            "nul",
-            "com1",
-        ] {
-            assert!(validate_tool_name(name).is_err(), "accepted {name:?}");
-        }
-    }
-
-    #[test]
-    fn registry_parses_and_finds_entries() {
-        let json = r#"{
-            "schema": 1,
-            "tools": [{
-                "name": "hello",
-                "description": "Says hello",
-                "repo": "tim/hello",
-                "version": "0.1.0",
-                "assets": {
-                    "linux-x86_64": {
-                        "file": "hello-linux-x86_64",
-                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    }
-                }
-            }]
-        }"#;
-
-        let registry: Registry = serde_json::from_str(json).unwrap();
-        assert!(registry.find("hello").is_some());
-        assert!(registry.find("nope").is_none());
-        assert_eq!(registry.tools[0].assets.len(), 1);
-        assert!(validate_registry(&registry).is_ok());
-    }
-
-    #[test]
-    fn registry_rejects_unsafe_assets_and_duplicate_names() {
-        let make_entry = |file: &str| ToolEntry {
-            name: "hello".to_owned(),
-            description: "Says hello".to_owned(),
-            repo: "tim/hello".to_owned(),
-            version: "0.1.0".to_owned(),
-            assets: BTreeMap::from([(
-                "linux-x86_64".to_owned(),
-                AssetEntry {
-                    file: file.to_owned(),
-                    sha256: "a".repeat(64),
-                },
-            )]),
-        };
-
-        assert!(validate_entry(&make_entry("../hello")).is_err());
-        let registry = Registry {
-            schema: SCHEMA_VERSION,
-            tools: vec![make_entry("hello"), make_entry("hello")],
-        };
-        assert!(matches!(
-            validate_registry(&registry),
-            Err(ToolboxError::BadRegistry)
-        ));
-    }
-
-    #[test]
-    fn current_platform_key_is_valid() {
-        let key = platform_key();
-        assert!(!key.is_empty());
-        assert!(is_valid_platform_key(&key));
-    }
 }

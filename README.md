@@ -38,11 +38,12 @@ zwex --version
 
 zwex list
 zwex install zwex-hello
-zwex run zwex-hello
+zwex zwex-hello
 zwex remove zwex-hello
+zwex update zwex-hello
 
-zwex self-update
-zwex self-update --check
+zwex update self
+zwex update self --check
 ```
 
 ## Updating
@@ -50,13 +51,13 @@ zwex self-update --check
 To install the newest version of zwex:
 
 ```bash
-zwex self-update
+zwex update self
 ```
 
 To only check whether a newer version exists:
 
 ```bash
-zwex self-update --check
+zwex update self --check
 ```
 
 ## Supported platforms
