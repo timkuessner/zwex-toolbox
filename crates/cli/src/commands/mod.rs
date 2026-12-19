@@ -1,20 +1,19 @@
-mod gui;
-pub mod info;
+mod display;
 pub mod install;
 pub mod list;
-pub mod maintenance;
+pub mod remove;
+pub mod run;
 pub mod search;
 mod self_update;
-pub mod tool;
 pub mod update;
 
 use std::process::ExitCode;
 
 use toolbox_core::ToolboxError;
 
-pub use gui::gui;
+use crate::ui::prompt;
 
-pub(crate) const REGISTRY_URL: &str = "…";
+pub(crate) const REGISTRY_URL: &str = "https://raw.githubusercontent.com/timkuessner/zwex-registry/main/registry.json";
 
 pub(crate) fn finish<T>(
     result: Result<T, ToolboxError>,
@@ -37,6 +36,9 @@ pub(crate) fn exit_code(ok: bool) -> ExitCode {
     }
 }
 
-pub(crate) fn is_community_reference(reference: &str) -> bool {
-    reference.contains('/')
+pub(crate) fn confirm_unverified(repository: &str, action: &str) -> bool {
+    eprintln!(
+        "warning: {repository} is an UNVERIFIED community tool. It has not been reviewed and runs with your user's permissions."
+    );
+    prompt::confirm(&format!("{action} it anyway?"))
 }

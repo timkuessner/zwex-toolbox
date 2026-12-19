@@ -23,8 +23,12 @@ impl ProgressLine {
             return;
         }
         self.last_percent = Some(percent);
-        self.visible = true;
         eprint!("\r{} {percent:>3}%", self.label);
+        self.visible = true;
+        if percent == 100 {
+            eprintln!();
+            self.visible = false;
+        }
         let _ = io::stderr().flush();
     }
 
@@ -39,25 +43,6 @@ impl ProgressLine {
 impl Drop for ProgressLine {
     fn drop(&mut self) {
         self.finish();
-    }
-}
-
-#[derive(Default)]
-pub struct MultiProgress {
-    current: Option<(String, ProgressLine)>,
-}
-
-impl MultiProgress {
-    pub fn update(&mut self, item: &str, downloaded: u64, total: Option<u64>) {
-        if self.current.as_ref().map(|(name, _)| name.as_str()) != Some(item) {
-            self.current = Some((
-                item.to_owned(),
-                ProgressLine::new(format!("Updating {item}...")),
-            ));
-        }
-        if let Some((_, line)) = &mut self.current {
-            line.update(downloaded, total);
-        }
     }
 }
 

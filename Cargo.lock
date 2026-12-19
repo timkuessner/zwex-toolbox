@@ -1597,16 +1597,15 @@ dependencies = [
 
 [[package]]
 name = "toolbox-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "clap",
  "toolbox-core",
- "toolbox-gui",
 ]
 
 [[package]]
 name = "toolbox-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "dirs",
  "flate2",
@@ -1624,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "toolbox-gui"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "toolbox-core",
 ]

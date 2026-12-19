@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 toolbox-core = { path = "../core" }
-toolbox-gui = { path = "../gui" }
 clap = { workspace = true }
 
 [[bin]]

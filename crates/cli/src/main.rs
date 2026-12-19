@@ -5,100 +5,77 @@ mod ui;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use toolbox_core::acquire_instance_lock;
 
-use commands::{info, install, list, maintenance, search, tool, update};
+use commands::{install, list, remove, run, search, update};
 
 #[derive(Debug, Parser)]
-#[command(name = "zwex", version, about = "Manage and run zwex tools")]
+#[command(
+    name = "zwex",
+    version,
+    about = "Install, update and run zwex tools",
+    arg_required_else_help = true,
+    after_help = "Run an installed tool with: zwex TOOL [ARGS...]"
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ListScope {
+    /// Only installed tools.
+    Installed,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// List tools available in the official registry.
-    List,
-
-    /// Search official packages. Add --community to search unverified GitHub packages.
+    /// List registry tools and 20 community tools (`zwex list installed` for installed tools).
+    List {
+        #[arg(value_enum)]
+        scope: Option<ListScope>,
+    },
+    /// Search the official registry and community tools.
     Search {
-        /// Text to search for in package names and descriptions.
+        /// Text to search for in tool names and descriptions.
         query: String,
-        /// Include repositories tagged with the zwex-tool-unverified GitHub topic.
-        #[arg(long)]
-        community: bool,
     },
-
-    /// Show package metadata and trust/source information.
-    Info {
-        /// Official package name or community OWNER/REPO reference.
-        package: String,
-    },
-
-    /// Refresh the signed official registry cache.
-    Sync,
-
-    /// Install a package, or search and pick packages with --search.
+    /// Install a verified tool (NAME) or a community tool (OWNER/REPO); updates it if already installed.
     Install {
-        /// Official package name, community OWNER/REPO reference, or search text with --search.
+        /// Tool name, OWNER/REPO, or search text with --search.
         package: String,
-        /// Treat PACKAGE as search text and choose what to install from the results.
+        /// Search for PACKAGE and choose what to install from the results.
         #[arg(long)]
         search: bool,
-        /// With --search: also search unverified community packages.
-        #[arg(long, requires = "search")]
-        community: bool,
-        /// Required for unverified community packages (skips the prompt with --search).
-        #[arg(long)]
-        allow_unverified: bool,
     },
-
-    /// Update installed packages (official and community) and zwex itself.
+    /// Update all installed tools and zwex, one tool, or `self`.
     Update {
-        /// Name of the installed package, or `self` for zwex itself. Omit to update everything.
+        /// Installed tool name, or `self`. Omit to update everything.
         name: Option<String>,
-        /// Check for updates without installing them.
-        #[arg(long)]
-        check: bool,
     },
-
-    /// Remove an installed package.
-    Remove { name: String },
-
-    /// Verify installed package files against their recorded SHA-256 metadata.
-    Verify { name: Option<String> },
-
-    /// Remove stale temporary files and expired registry cache files.
-    Clean,
-
-    /// Diagnose store, platform, and official-registry availability.
-    Doctor,
-
-    /// Execute an installed tool directly.
+    /// Remove an installed tool (runs its pre-remove hook).
+    Remove {
+        name: String,
+        /// Skip the pre-remove hook and integrity check.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run an installed tool.
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
 
 impl Commands {
     fn needs_exclusive_lock(&self) -> bool {
-        match self {
-            Commands::Clean => true,
-            Commands::Update { name, check: false } => name.as_deref().is_none_or(|n| n == "self"),
-            _ => false,
-        }
+        matches!(self, Commands::Update { name } if name.as_deref().is_none_or(|name| name == "self"))
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let exclusive = cli
-        .command
-        .as_ref()
-        .is_some_and(Commands::needs_exclusive_lock);
 
-    let _lock = match acquire_instance_lock(exclusive) {
+    let _lock = match acquire_instance_lock(cli.command.needs_exclusive_lock()) {
         Ok(lock) => lock,
         Err(error) => {
             errors::report(&error);
@@ -107,27 +84,15 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Some(Commands::List) => list::list_tools(),
-        Some(Commands::Search { query, community }) => search::search_packages(&query, community),
-        Some(Commands::Info { package }) => info::package_info(&package),
-        Some(Commands::Sync) => maintenance::sync_registry(),
-        Some(Commands::Install {
+        Commands::List { scope } => list::list(matches!(scope, Some(ListScope::Installed))),
+        Commands::Search { query } => search::search(&query),
+        Commands::Install {
             package,
             search: true,
-            community,
-            allow_unverified,
-        }) => install::install_from_search(&package, community, allow_unverified),
-        Some(Commands::Install {
-            package,
-            allow_unverified,
-            ..
-        }) => install::install_reference(&package, allow_unverified),
-        Some(Commands::Update { name, check }) => update::update(name.as_deref(), check),
-        Some(Commands::Remove { name }) => tool::remove_tool(&name),
-        Some(Commands::Verify { name }) => maintenance::verify(name.as_deref()),
-        Some(Commands::Clean) => maintenance::clean(),
-        Some(Commands::Doctor) => maintenance::doctor(),
-        Some(Commands::External(args)) => tool::run_tool(&args),
-        None => commands::gui(),
+        } => install::install_from_search(&package),
+        Commands::Install { package, .. } => install::install(&package),
+        Commands::Update { name } => update::update(name.as_deref()),
+        Commands::Remove { name, force } => remove::remove(&name, force),
+        Commands::External(args) => run::run(&args),
     }
 }

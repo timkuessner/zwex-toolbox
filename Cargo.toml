@@ -9,7 +9,7 @@ codegen-units = 1
 panic = "abort"
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 license = "MIT"
 

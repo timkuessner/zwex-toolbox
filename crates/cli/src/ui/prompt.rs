@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 pub fn pick_numbers(count: usize) -> io::Result<Vec<usize>> {
     loop {
-        print!("Select packages to install (e.g. 1, 1 3, 2-4, all; Enter to cancel): ");
+        print!("Select tools to install (e.g. 1, 1 3, 2-4, all; Enter to cancel): ");
         io::stdout().flush()?;
-
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line)? == 0 {
             println!();
@@ -18,15 +17,20 @@ pub fn pick_numbers(count: usize) -> io::Result<Vec<usize>> {
     }
 }
 
-pub fn confirm(question: &str) -> io::Result<bool> {
-    print!("{question} [y/N] ");
-    io::stdout().flush()?;
+pub fn confirm(question: &str) -> bool {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        eprintln!("{question} [y/N] n (no interactive terminal, answering no)");
+        return false;
+    }
+    eprint!("{question} [y/N] ");
+    let _ = io::stderr().flush();
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    if stdin.lock().read_line(&mut line).is_err() {
+        eprintln!();
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn parse_selection(input: &str, count: usize) -> Result<Vec<usize>, String> {
@@ -37,7 +41,6 @@ fn parse_selection(input: &str, count: usize) -> Result<Vec<usize>, String> {
     if input.eq_ignore_ascii_case("all") {
         return Ok((0..count).collect());
     }
-
     let mut selected = BTreeSet::new();
     for token in input
         .split(|c: char| c == ',' || c.is_whitespace())

@@ -26,17 +26,17 @@ pub enum ToolboxError {
     #[error("the registry file is malformed or contains invalid entries")]
     BadRegistry,
 
-    #[error("invalid package manifest: {0}")]
+    #[error("invalid zwex.json: {0}")]
     InvalidManifest(String),
 
-    #[error("unsupported package manifest schema {0}; this version supports schema 1")]
+    #[error("unsupported zwex.json schema {0}; this version supports schema 1")]
     UnsupportedManifestSchema(u32),
 
     #[error("invalid community package reference {0:?}; expected OWNER/REPO")]
     InvalidPackageReference(String),
 
-    #[error("community packages are unverified; pass --allow-unverified to install")]
-    CommunityOptInRequired,
+    #[error("search text must contain 1 to 200 printable characters without quotes or backslashes")]
+    InvalidSearchQuery,
 
     #[error("GitHub API rate limit reached")]
     GithubRateLimited,
@@ -44,17 +44,12 @@ pub enum ToolboxError {
     #[error("archive extraction failed: {0}")]
     Archive(String),
 
-    #[error("execution with the {0} runtime is not implemented in this version of zwex")]
-    UnsupportedRuntime(String),
-
     #[error(
         "Python 3 with venv support was not found on PATH; install Python 3 with the venv module to install this package"
     )]
     PythonUnavailable,
 
-    #[error(
-        "the installed package Python environment is missing or invalid; reinstall the package"
-    )]
+    #[error("the installed tool's Python environment is missing or invalid; reinstall the tool")]
     PythonEnvironmentInvalid,
 
     #[error("could not configure the package Python environment: {0}")]
@@ -66,10 +61,10 @@ pub enum ToolboxError {
         status: Option<i32>,
     },
 
-    #[error("installed package metadata is malformed")]
+    #[error("installed package metadata is missing or malformed")]
     BadPackageMetadata,
 
-    #[error("unsupported metadata schema {0}; this version supports schema 1")]
+    #[error("unsupported metadata schema {0}")]
     UnsupportedSchema(u32),
 
     #[error("invalid tool name {0:?}")]
@@ -92,6 +87,29 @@ pub enum ToolboxError {
 
     #[error("no build of {name} for {platform}")]
     UnsupportedPlatform { name: String, platform: String },
+
+    #[error(
+        "the zwex.json in {repository} at tag v{version} does not match the signed registry copy"
+    )]
+    ManifestMismatch { repository: String, version: String },
+
+    #[error(
+        "a tool named {name:?} is already installed from {installed}; cannot install it from {requested}"
+    )]
+    NameConflict {
+        name: String,
+        installed: String,
+        requested: String,
+    },
+
+    #[error("the {hook} hook failed with exit status {status:?}")]
+    HookFailed {
+        hook: &'static str,
+        status: Option<i32>,
+    },
+
+    #[error("integrity check failed for {name:?}: {detail}")]
+    IntegrityCheckFailed { name: String, detail: String },
 
     #[error("the expected checksum is not a valid SHA-256 hex digest")]
     InvalidChecksum,
