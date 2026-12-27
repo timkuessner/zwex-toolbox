@@ -13,7 +13,8 @@ use toolbox_core::ToolboxError;
 
 use crate::ui::prompt;
 
-pub(crate) const REGISTRY_URL: &str = "https://raw.githubusercontent.com/timkuessner/zwex-registry/main/registry.json";
+pub(crate) const REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/timkuessner/zwex-registry/main/registry.json";
 
 pub(crate) fn finish<T>(
     result: Result<T, ToolboxError>,

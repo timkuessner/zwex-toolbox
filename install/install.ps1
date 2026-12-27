@@ -110,6 +110,24 @@ function Install-Zwex {
         }
         Remove-Item $Old -Force -ErrorAction SilentlyContinue
 
+        try {
+            $Icon = Join-Path $InstallDir "zwex.ico"
+            $Link = Join-Path ([Environment]::GetFolderPath("Programs")) "zwex.lnk"
+            $Shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($Link)
+            $Shortcut.TargetPath = $Destination
+            try {
+                Invoke-WebRequest -UseBasicParsing -OutFile $Icon -Uri "https://raw.githubusercontent.com/$Repo/main/crates/gui/src/assets/zwex.ico"
+                $Shortcut.IconLocation = "$Icon,0"
+            }
+            catch {
+                Write-Warning "Could not download the icon."
+            }
+            $Shortcut.Save()
+        }
+        catch {
+            Write-Warning "Could not create the Start menu shortcut: $($_.Exception.Message)"
+        }
+
         $Changed = $false
         $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
         try {

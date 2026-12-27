@@ -2,25 +2,22 @@ mod commands;
 mod errors;
 mod ui;
 
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use commands::{install, list, remove, run, search, update};
 use std::ffi::OsString;
 use std::process::ExitCode;
-
-use clap::{Parser, Subcommand, ValueEnum};
 use toolbox_core::acquire_instance_lock;
-
-use commands::{install, list, remove, run, search, update};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "zwex",
     version,
     about = "Install, update and run zwex tools",
-    arg_required_else_help = true,
-    after_help = "Run an installed tool with: zwex TOOL [ARGS...]"
+    after_help = "Run `zwex` without arguments to open the window.\nRun an installed tool with: zwex TOOL [ARGS...]"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -75,7 +72,11 @@ impl Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let _lock = match acquire_instance_lock(cli.command.needs_exclusive_lock()) {
+    let Some(command) = cli.command else {
+        return open_gui();
+    };
+
+    let _lock = match acquire_instance_lock(command.needs_exclusive_lock()) {
         Ok(lock) => lock,
         Err(error) => {
             errors::report(&error);
@@ -83,7 +84,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match cli.command {
+    match command {
         Commands::List { scope } => list::list(matches!(scope, Some(ListScope::Installed))),
         Commands::Search { query } => search::search(&query),
         Commands::Install {
@@ -94,5 +95,17 @@ fn main() -> ExitCode {
         Commands::Update { name } => update::update(name.as_deref()),
         Commands::Remove { name, force } => remove::remove(&name, force),
         Commands::External(args) => run::run(&args),
+    }
+}
+
+fn open_gui() -> ExitCode {
+    match toolbox_gui::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: could not open the window: {error}");
+            eprintln!("hint: the command line still works:\n");
+            eprintln!("{}", Cli::command().render_help());
+            ExitCode::FAILURE
+        }
     }
 }

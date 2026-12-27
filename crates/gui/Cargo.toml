@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 toolbox-core = { path = "../core" }
+eframe = { workspace = true }
+egui_extras = { workspace = true }

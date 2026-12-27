@@ -102,6 +102,9 @@ pub enum ToolboxError {
         requested: String,
     },
 
+    #[error("the name {0:?} belongs to an official tool")]
+    ReservedName(String),
+
     #[error("the {hook} hook failed with exit status {status:?}")]
     HookFailed {
         hook: &'static str,

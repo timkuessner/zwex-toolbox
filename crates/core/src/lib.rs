@@ -28,5 +28,6 @@ pub use self_update::{
 pub use tools::{
     COMMUNITY_LIST_LIMIT, InstallOutcome, InstallPlan, InstalledTool, ToolInfo, ToolListing,
     ToolUpdateCheck, ToolUpdateStatus, check_updates, install_package, installed_tool,
-    list_available, list_installed, plan_install, remove, resolve_package, run, search_tools,
+    installed_tools, list_available, list_installed, plan_install, remove, resolve_package, run,
+    run_until, search_tools,
 };

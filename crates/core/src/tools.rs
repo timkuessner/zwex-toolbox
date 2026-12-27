@@ -34,7 +34,7 @@ use crate::store::{
     write_atomic,
 };
 
-const INSTALLED_METADATA_SCHEMA: u32 = 2;
+const INSTALLED_METADATA_SCHEMA: u32 = 1;
 const MAX_INSTALLED_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INSTALLED_FILES: usize = 10_000;
 const MAX_INSTALLED_BYTES: u64 = 1024 * 1024 * 1024;
@@ -237,6 +237,19 @@ pub fn list_installed(registry_url: &str) -> Result<Vec<ToolInfo>, ToolboxError>
     Ok(tools)
 }
 
+pub fn installed_tools() -> Result<Vec<InstalledTool>, ToolboxError> {
+    Ok(installed_entries()?
+        .into_iter()
+        .filter_map(|(name, entry)| {
+            Some(InstalledTool {
+                name,
+                version: entry.version,
+                source: entry.metadata?.source,
+            })
+        })
+        .collect())
+}
+
 fn official_tools(
     registry: &Registry,
     installed: &BTreeMap<String, InstalledEntry>,
@@ -291,7 +304,13 @@ pub fn resolve_package(registry_url: &str, reference: &str) -> Result<Package, T
         let registry = fetch_registry(registry_url)?;
         return match registry.find_by_repository(reference) {
             Some(entry) => entry.to_package(),
-            None => resolve_community_package(reference),
+            None => {
+                let package = resolve_community_package(reference)?;
+                if registry.find_by_name(package.name()).is_some() {
+                    return Err(ToolboxError::ReservedName(package.name().to_owned()));
+                }
+                Ok(package)
+            }
         };
     }
 
@@ -313,12 +332,9 @@ pub fn plan_install(package: &Package) -> Result<InstallPlan, ToolboxError> {
     let Some(installed_version) = installed.get(package.name()) else {
         return Ok(InstallPlan::Install);
     };
-    let metadata = read_package_metadata(package.name(), installed_version)
-        .ok()
-        .flatten();
-    if let Some(metadata) = &metadata
-        && !same_repository(metadata.source.repository(), package.repository())
-    {
+    let metadata = read_package_metadata(package.name(), installed_version)?
+        .ok_or(ToolboxError::BadPackageMetadata)?;
+    if !same_repository(metadata.source.repository(), package.repository()) {
         return Err(ToolboxError::NameConflict {
             name: package.name().to_owned(),
             installed: metadata.source.repository().to_owned(),
@@ -333,11 +349,9 @@ pub fn plan_install(package: &Package) -> Result<InstallPlan, ToolboxError> {
             },
             Ordering::Less => InstallPlan::UpToDate,
             Ordering::Equal => {
-                let intact = metadata.as_ref().is_some_and(|metadata| {
-                    metadata.manifest == package.manifest
-                        && metadata.source == package.source
-                        && check_integrity(package.name(), installed_version, metadata).is_ok()
-                });
+                let intact = metadata.manifest == package.manifest
+                    && metadata.source == package.source
+                    && check_integrity(package.name(), installed_version, &metadata).is_ok();
                 if intact {
                     InstallPlan::UpToDate
                 } else {
@@ -352,7 +366,7 @@ pub fn install_package(
     package: &Package,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<InstallOutcome, ToolboxError> {
-    let _lock = try_tool_lock(package.name(), true)?
+    let lock = try_tool_lock(package.name(), true)?
         .ok_or_else(|| ToolboxError::ToolBusy(package.name().to_owned()))?;
 
     let plan = plan_install(package)?;
@@ -360,6 +374,27 @@ pub fn install_package(
         return Ok(InstallOutcome::UpToDate);
     }
 
+    if let Err(error) = verify_and_install(package, &plan, progress) {
+        if plan == InstallPlan::Install {
+            discard_failed_install(package.name());
+            let _ = lock.delete();
+        }
+        return Err(error);
+    }
+
+    Ok(match plan {
+        InstallPlan::Install => InstallOutcome::Installed,
+        InstallPlan::Update { from } => InstallOutcome::Updated { from },
+        InstallPlan::Reinstall => InstallOutcome::Reinstalled,
+        InstallPlan::UpToDate => InstallOutcome::UpToDate,
+    })
+}
+
+fn verify_and_install(
+    package: &Package,
+    plan: &InstallPlan,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), ToolboxError> {
     if let PackageSource::Official { repository } = &package.source {
         let published = fetch_tagged_manifest(repository, package.version())?;
         if published != package.manifest {
@@ -370,18 +405,18 @@ pub fn install_package(
         }
     }
 
-    let previous = match &plan {
+    let previous = match plan {
         InstallPlan::Update { from } => Some(from.as_str()),
         _ => None,
     };
-    install_locked(package, previous, progress)?;
+    install_locked(package, previous, progress)
+}
 
-    Ok(match plan {
-        InstallPlan::Install => InstallOutcome::Installed,
-        InstallPlan::Update { from } => InstallOutcome::Updated { from },
-        InstallPlan::Reinstall => InstallOutcome::Reinstalled,
-        InstallPlan::UpToDate => InstallOutcome::UpToDate,
-    })
+fn discard_failed_install(name: &str) {
+    let parents = [tools_root(), temp_root(), data_root()];
+    for parent in parents.into_iter().flatten() {
+        let _ = fs::remove_dir(parent.join(name));
+    }
 }
 
 pub fn check_updates(
@@ -482,7 +517,9 @@ fn install_locked(
     }
 
     prepare_directory(&store_root()?)?;
-    let temp_directory = temp_root()?;
+    let temp_parent = temp_root()?;
+    prepare_directory(&temp_parent)?;
+    let temp_directory = temp_parent.join(&manifest.name);
     prepare_directory(&temp_directory)?;
     let tools_directory = tools_root()?;
     prepare_directory(&tools_directory)?;
@@ -529,6 +566,7 @@ fn install_locked(
         let _ = fs::remove_dir_all(backup);
     }
     prune_old_versions(&tool_directory, &manifest.version);
+    let _ = fs::remove_dir(&temp_directory);
     Ok(())
 }
 
@@ -637,7 +675,18 @@ pub fn installed_tool(name: &str) -> Result<InstalledTool, ToolboxError> {
 }
 
 pub fn run(name: &str, args: &[OsString]) -> Result<i32, ToolboxError> {
+    run_until(name, args, &atomic::AtomicBool::new(false))
+}
+
+pub fn run_until(
+    name: &str,
+    args: &[OsString],
+    stop: &atomic::AtomicBool,
+) -> Result<i32, ToolboxError> {
     validate_tool_name(name)?;
+    if !read_installed()?.contains_key(name) {
+        return Err(ToolboxError::NotInstalled(name.to_owned()));
+    }
     let _lock =
         try_tool_lock(name, false)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
     let installed = read_installed()?;
@@ -649,19 +698,31 @@ pub fn run(name: &str, args: &[OsString]) -> Result<i32, ToolboxError> {
 
     let root = package_root(name, version)?;
     let mut command = tool_command(&root, &metadata.manifest, None)?;
-    let status = command.args(args).status().map_err(ToolboxError::Spawn)?;
-    Ok(exit_code_of(status))
+
+    let mut child = command.args(args).spawn().map_err(ToolboxError::Spawn)?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(exit_code_of(status));
+        }
+        if stop.load(atomic::Ordering::Relaxed) {
+            child.kill()?;
+            child.wait()?;
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 pub fn remove(name: &str, force: bool) -> Result<(), ToolboxError> {
     validate_tool_name(name)?;
-    let _lock =
-        try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
+    let lock = try_tool_lock(name, true)?.ok_or_else(|| ToolboxError::ToolBusy(name.to_owned()))?;
     let installed = read_installed()?;
-    let version = installed
-        .get(name)
-        .ok_or_else(|| ToolboxError::NotInstalled(name.to_owned()))?
-        .clone();
+    let Some(version) = installed.get(name).cloned() else {
+        remove_if_present(&tools_root()?.join(name))?;
+        remove_if_present(&temp_root()?.join(name))?;
+        let _ = lock.delete();
+        return Err(ToolboxError::NotInstalled(name.to_owned()));
+    };
 
     if !force {
         let metadata =
@@ -677,11 +738,15 @@ pub fn remove(name: &str, force: bool) -> Result<(), ToolboxError> {
         }
     }
 
+    remove_if_present(&tools_root()?.join(name))?;
+    remove_if_present(&data_root()?.join(name))?;
+    remove_if_present(&temp_root()?.join(name))?;
+
     let metadata_lock = try_metadata_lock()?.ok_or(ToolboxError::StoreBusy)?;
     update_installed(&metadata_lock, name, None)?;
     drop(metadata_lock);
-    remove_if_present(&tools_root()?.join(name))?;
-    remove_if_present(&store_root()?.join(DATA_DIRNAME).join(name))?;
+
+    let _ = lock.delete();
     Ok(())
 }
 
@@ -970,8 +1035,12 @@ fn package_root(name: &str, version: &str) -> Result<PathBuf, ToolboxError> {
     Ok(tools_root()?.join(name).join(version))
 }
 
+fn data_root() -> Result<PathBuf, ToolboxError> {
+    Ok(store_root()?.join(DATA_DIRNAME))
+}
+
 fn data_directory(name: &str) -> Result<PathBuf, ToolboxError> {
-    let parent = store_root()?.join(DATA_DIRNAME);
+    let parent = data_root()?;
     prepare_directory(&parent)?;
     let directory = parent.join(name);
     prepare_directory(&directory)?;

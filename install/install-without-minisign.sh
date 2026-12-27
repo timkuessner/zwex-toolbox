@@ -49,6 +49,61 @@ add_path() {
     fi
 }
 
+add_app() (
+    umask 022
+    exe="$1"
+    id='com.timkuessner.zwex'
+    png="$TMPD/zwex.png"
+
+    if ! fetch 'https://raw.githubusercontent.com/timkuessner/zwex-toolbox/main/crates/gui/src/assets/zwex.png' "$png"; then
+        echo 'Could not download the icon, skipping the app entry.'
+        exit 0
+    fi
+
+    case "$(uname -s)" in
+        Linux)
+            data="${XDG_DATA_HOME:-$HOME/.local/share}"
+            mkdir -p "$data/applications" "$data/icons"
+            cp "$png" "$data/icons/$id.png"
+            cat > "$data/applications/$id.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=zwex
+Comment=Install, update and run zwex tools
+Exec="$exe"
+Icon=$data/icons/$id.png
+Terminal=false
+Categories=Utility;
+StartupWMClass=$id
+EOF
+            ;;
+        Darwin)
+            app="$HOME/Applications/zwex.app"
+            set="$TMPD/zwex.iconset"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$set"
+            for size in 16 32 128 256 512; do
+                sips -z $size $size "$png" --out "$set/icon_${size}x${size}.png" >/dev/null
+                sips -z $((size * 2)) $((size * 2)) "$png" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$set" -o "$app/Contents/Resources/zwex.icns"
+            cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>zwex</string>
+<key>CFBundleIdentifier</key><string>$id</string>
+<key>CFBundleExecutable</key><string>zwex</string>
+<key>CFBundleIconFile</key><string>zwex</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>
+</dict></plist>
+EOF
+            printf '#!/bin/sh\nexec "%s"\n' "$exe" > "$app/Contents/MacOS/zwex"
+            chmod 755 "$app/Contents/MacOS/zwex"
+            touch "$app"
+            ;;
+    esac
+)
+
 main() {
     local repo='timkuessner/zwex-toolbox'
     local base_url="https://github.com/${repo}/releases/latest/download"
@@ -167,6 +222,8 @@ main() {
 
     printf 'Installed zwex to %s/zwex\n' "$install_dir"
 
+    add_app "$install_dir/zwex" || echo 'Could not add the app entry.'
+
     case ":${PATH:-}:" in
         *":${install_dir}:"*)
             ;;
@@ -201,7 +258,7 @@ main() {
             ;;
     esac
 
-	printf '\nInstallation complete.\n'
+    printf '\nInstallation complete.\n'
     "$install_dir/zwex" --version
 }
 
